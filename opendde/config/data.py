@@ -2,14 +2,9 @@
 # Copyright (c) 2026 Aureka AI Research
 # pylint: disable=C0114
 import os
-from pathlib import Path
 from typing import Any
 
-
-def default_root_dir() -> str:
-    """Fallback OpenDDE root used when ``OPENDDE_ROOT_DIR`` is unset."""
-    return "/home.galaxy4/share/OpenDDE"
-
+from opendde.config.common.paths import default_root_dir
 
 OPENDDE_ROOT_DIR = os.environ.get("OPENDDE_ROOT_DIR", default_root_dir())
 DATA_ROOT = OPENDDE_ROOT_DIR
