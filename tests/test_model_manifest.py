@@ -382,7 +382,7 @@ def test_download_script_verifies_official_filename_for_custom_model(tmp_path):
 
 def test_concurrent_zst_downloads_use_unique_temporary_files(tmp_path):
     filenames = (
-        "pdb_seqres_2022_09_28.fasta.zst",
+        "pdb_seqres.fasta.zst",
         "nt_rna_2023_02_23_clust_seq_id_90_cov_80_rep_seq.fasta.zst",
         "rfam_14_9_clust_seq_id_90_cov_80_rep_seq.fasta.zst",
         "rnacentral_active_seq_id_90_cov_80_linclust.fasta.zst",

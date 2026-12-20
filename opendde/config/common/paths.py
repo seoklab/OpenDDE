@@ -11,5 +11,8 @@ def default_root_dir() -> str:
     of the user's bare home directory and out of a read-only ``site-packages``
     for pip/wheel installs.
     """
+    site_root = "/home.galaxy4/share/OpenDDE"
+    if Path(site_root).is_dir():
+        return site_root
     cache_home = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
     return str(Path(cache_home) / "opendde")
