@@ -127,6 +127,7 @@ class InferenceRunner:
             base_dir=self.configs.dump_dir,
             need_atom_confidence=self.configs.need_atom_confidence,
             sorted_by_ranking_score=self.configs.sorted_by_ranking_score,
+            confidence_format=self.configs.confidence_format,
         )
         self.error_dir = opjoin(self.configs.dump_dir, "ERR")
 

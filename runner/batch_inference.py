@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, List, Optional, Union
+from typing import Any, List, Literal, Optional, Union
 
 import click
 from Bio import SeqIO
@@ -246,6 +246,7 @@ def build_predict_config(
     use_template: bool = False,
     use_rna_msa: bool = False,
     need_atom_confidence: bool = True,
+    confidence_format: Literal["npz", "json"] = "npz",
     kalign_binary_path: Optional[str] = None,
     use_tfg_guidance: bool = False,
     tfg_rigid: tuple[str, ...] = (),
@@ -281,6 +282,7 @@ def build_predict_config(
     configs.use_template = use_template
     configs.use_rna_msa = use_rna_msa
     configs.need_atom_confidence = need_atom_confidence
+    configs.confidence_format = confidence_format
     configs.sample_diffusion.guidance["enable"] = use_tfg_guidance
     configs.sample_diffusion.guidance["rigid"].update(parse_rigid_overrides(tfg_rigid))
     # Revalidate the assigned values.
@@ -430,6 +432,12 @@ def inference_jsons(
     type=bool,
     default=True,
     help="Whether to compute atom-level confidence scores.",
+)
+@click.option(
+    "--confidence_format",
+    type=click.Choice(["npz", "json"]),
+    default="npz",
+    help="File format for confidence outputs.",
 )
 @click.option(
     "--kalign_binary_path",

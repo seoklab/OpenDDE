@@ -15,6 +15,7 @@ inference_configs: dict[str, Any] = {
     "seeds": ListValue([], dtype=int),
     "dump_dir": "./output",
     "need_atom_confidence": True,
+    "confidence_format": "npz",
     "sorted_by_ranking_score": True,
     "device": "auto",
     "input_json_path": RequiredValue(str),
