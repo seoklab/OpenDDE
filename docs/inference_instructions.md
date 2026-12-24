@@ -1,44 +1,16 @@
 # Inference Instructions
 
-Concise reference for installing OpenDDE, preparing runtime data, and running
-`opendde` commands. For Docker, see
-[docker_installation.md](./docker_installation.md).
+Concise reference for preparing runtime data and running the inference
+commands of `runner/batch_inference.py`.
 
-## Install
+## Environment
 
-OpenDDE requires Python `>=3.11`. Install `uv` if needed:
-
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-source "$HOME/.local/bin/env"
-```
-
-GPU install:
-
-```bash
-uv venv --python 3.11
-source .venv/bin/activate
-uv pip install --torch-backend cu126 'opendde[gpu]'
-opendde doctor
-```
-
-CPU install:
-
-```bash
-uv venv --python 3.11
-source .venv/bin/activate
-uv pip install --torch-backend cpu 'opendde[cpu]'
-opendde doctor
-```
-
-Source install from a checkout:
-
-```bash
-uv venv --python 3.11
-source .venv/bin/activate
-uv pip install --torch-backend cu126 -e '.[gpu]'
-opendde doctor
-```
+Run commands either inside the official `aurekaresearch/opendde:v2` Docker
+image (which ships Python `3.13`, PyTorch `2.12`, `opendde` CLI, and
+`OpenDDE-Kernel` GPU acceleration pre-installed) or from a source checkout
+installed with `uv`, as described in the [README](../README.md#installation).
+At runtime, `--device auto` uses CUDA when available, then Apple Silicon MPS,
+and otherwise falls back to CPU.
 
 ## Runtime data
 
@@ -46,10 +18,22 @@ Set `OPENDDE_ROOT_DIR` to the directory that stores checkpoints and runtime data
 
 ```text
 $OPENDDE_ROOT_DIR/
-├── checkpoint/opendde.pt
+├── checkpoint/opendde_v2.pt
 ├── common/
 └── search_database/        # needed for local template/RNA-MSA search
 ```
+
+Inference loads the checkpoint from `--load_checkpoint_path`, or else the
+released checkpoint of the model under `$OPENDDE_ROOT_DIR/checkpoint/`; it does
+not download checkpoints. Missing `common/` files are downloaded on first use.
+
+`common/components.cif.rdkit_mol.pkl` is the prebuilt CCD cache (reference
+conformers of every CCD component). It was generated offline with rdkit
+2025.9.3 and pdbeccdutils 1.0.4; inference only reads it. The rdkit 2026.9.1
+of this image reads the cache bit-identically (inference features of CCD
+ligands were verified unchanged against rdkit 2025.9.3). Only SMILES ligands,
+whose reference conformer is generated at run time with ETKDG, depend on the
+rdkit version.
 
 Prepare data from a source checkout:
 
@@ -65,50 +49,45 @@ search databases are not needed:
 bash scripts/download_opendde_data.sh --skip-search-database
 ```
 
-If you already have a checkpoint:
+If you already have a custom checkpoint, keep a descriptive filename and pass
+it directly. Use `--skip-model` when preparing only the remaining runtime data:
 
 ```bash
 mkdir -p "$OPENDDE_ROOT_DIR/checkpoint"
-cp /path/to/opendde.pt "$OPENDDE_ROOT_DIR/checkpoint/opendde.pt"
+cp /path/to/my_checkpoint.pt \
+  "$OPENDDE_ROOT_DIR/checkpoint/my_checkpoint.pt"
+bash scripts/download_opendde_data.sh --skip-model
+python runner/batch_inference.py pred \
+  --load_checkpoint_path "$OPENDDE_ROOT_DIR/checkpoint/my_checkpoint.pt" \
+  -i examples/cofold/input.json \
+  -o ./output
 ```
 
-Alternatively, keep the checkpoint anywhere readable and pass it directly with
-`opendde pred --load_checkpoint_path /path/to/opendde_abag.pt`.
+The names `opendde_v2.pt`, `opendde.pt` and `opendde_abag.pt` are reserved for
+released assets. Their authoritative links, sizes, and digests are in
+[supported_models.md](./supported_models.md).
 
-Released checkpoints:
+`opendde_v2.pt` is the default checkpoint of the default model `opendde_v2`;
+`opendde.pt` is the default checkpoint of `-n opendde_v1`. The ABAG-optimized
+checkpoint is an `opendde_v1` checkpoint: keep it as `opendde_abag.pt` and pass
+it with `-n opendde_v1 --load_checkpoint_path`, for example
+`python runner/batch_inference.py pred -n opendde_v1 --load_checkpoint_path "$OPENDDE_ROOT_DIR/checkpoint/opendde_abag.pt"`.
 
-| Checkpoint | Use case | Download |
-| --- | --- | --- |
-| `opendde.pt` | General-purpose OpenDDE checkpoint. | [opendde.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/main/opendde.pt) |
-| `opendde_abag.pt` | ABAG-optimized checkpoint for antibody-antigen complexes. | [opendde_abag.pt](https://huggingface.co/aurekaresearch/OpenDDE/resolve/main/opendde_abag.pt) |
-
-Use `opendde.pt` with `-n opendde_v1` as the default general-purpose
-checkpoint. To use the ABAG-optimized checkpoint, keep it as
-`opendde_abag.pt` and pass it with `--load_checkpoint_path`, for example
-`opendde pred --load_checkpoint_path "$OPENDDE_ROOT_DIR/checkpoint/opendde_abag.pt"`.
-
-Concrete setup:
+Install the ABAG checkpoint with the same helper:
 
 ```bash
 export OPENDDE_ROOT_DIR=/path/to/opendde_data
-mkdir -p "$OPENDDE_ROOT_DIR/checkpoint"
-
-# General-purpose checkpoint used by default with -n opendde_v1.
-curl -L \
-  -o "$OPENDDE_ROOT_DIR/checkpoint/opendde.pt" \
-  https://huggingface.co/aurekaresearch/OpenDDE/resolve/main/opendde.pt
-
-# ABAG-optimized checkpoint, selected with --load_checkpoint_path.
-curl -L \
-  -o "$OPENDDE_ROOT_DIR/checkpoint/opendde_abag.pt" \
-  https://huggingface.co/aurekaresearch/OpenDDE/resolve/main/opendde_abag.pt
+bash scripts/download_opendde_data.sh \
+  --checkpoint opendde_abag.pt \
+  --skip-common \
+  --skip-search-database
 ```
 
 Then run general-purpose inference without an explicit checkpoint path. For ABAG
 inference, add:
 
 ```bash
---load_checkpoint_path "$OPENDDE_ROOT_DIR/checkpoint/opendde_abag.pt"
+-n opendde_v1 --load_checkpoint_path "$OPENDDE_ROOT_DIR/checkpoint/opendde_abag.pt"
 ```
 
 Useful environment variables:
@@ -116,10 +95,12 @@ Useful environment variables:
 | Variable | Purpose |
 | --- | --- |
 | `OPENDDE_ROOT_DIR` | Checkpoints, common files, search databases. Defaults to `~/.cache/opendde`. |
-| `OPENDDE_DEPENDENCY_URL` | Override checkpoint download root. |
+| `OPENDDE_DEPENDENCY_URL` | Override the checkpoint download root of `scripts/download_opendde_data.sh`. |
 | `OPENDDE_COMMON_URL` | Override common runtime file download root. Falls back to `OPENDDE_DEPENDENCY_URL` when set. |
 | `OPENDDE_SEARCH_DATABASE_URL` | Override template/RNA-MSA database download root. |
 | `LAYERNORM_TYPE` | LayerNorm backend; defaults to `torch`. Set to `fast_layernorm` to opt into the fused kernel. |
+| `TRIANGLE_ATTENTION` / `TRIANGLE_MULTIPLICATIVE` | Triangle kernel selection, `cuequivariance` or `torch`; the CLI flags `--triatt_kernel` / `--trimul_kernel` default to `auto`. |
+| `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` | Useful for large inputs. |
 
 Template/RNA-MSA preprocessing also needs HMMER. Template inference may need
 `kalign`:
@@ -157,21 +138,21 @@ Full schema: [infer_json_format.md](./infer_json_format.md).
 Convert a structure file to JSON:
 
 ```bash
-opendde json -i examples/7pzb.pdb -o ./output --altloc first
-opendde json -i examples/2lwu.cif -o ./output --altloc first --assembly_id 1
+python runner/batch_inference.py json -i examples/cofold/structures/7pzb.pdb -o ./output --altloc first
+python runner/batch_inference.py json -i examples/cofold/structures/2lwu.cif -o ./output --altloc first --assembly_id 1
 ```
 
 ## Preprocess optional features
 
 ```bash
 # Protein MSA
-opendde msa -i examples/input.json -o ./output
+python runner/batch_inference.py msa -i examples/cofold/input.json -o ./output
 
 # Protein MSA + template search
-opendde mt -i examples/input.json -o ./output
+python runner/batch_inference.py mt -i examples/cofold/input.json -o ./output
 
 # Protein MSA + template search + RNA MSA when RNA is present
-opendde prep -i examples/input.json -o ./output
+python runner/batch_inference.py prep -i examples/cofold/input.json -o ./output
 ```
 
 Notes:
@@ -189,16 +170,16 @@ Details: [msa_template_pipeline.md](./msa_template_pipeline.md).
 Standard run:
 
 ```bash
-opendde pred -i examples/input.json -o ./output -n opendde_v1
+python runner/batch_inference.py pred -i examples/cofold/input.json -o ./output -n opendde_v2
 ```
 
 Compatibility run with the standard step/cycle counts:
 
 ```bash
-opendde pred \
-  -i examples/input.json \
+python runner/batch_inference.py pred \
+  -i examples/cofold/input.json \
   -o ./output \
-  -n opendde_v1 \
+  -n opendde_v2 \
   --use_msa false \
   --use_template false \
   --use_rna_msa false \
@@ -207,74 +188,57 @@ opendde pred \
   --cycle 10
 ```
 
-Inference defaults to `fp32` and `auto` triangle kernels (PyTorch on CPU,
-cuEquivariance on a CUDA GPU), so neither needs to be set explicitly.
+Inference defaults to `--device auto`, `bf16`, and `auto` triangle kernels.
+Device auto-selection uses NVIDIA CUDA when available and otherwise CPU.
+cuEquivariance is selected only when its Linux CUDA packages import successfully;
+otherwise the model uses PyTorch triangle kernels.
 
+## Multi-GPU inference
 
-## 4-GPU Fold-CP inference
-
-> Note: the current Fold-CP path is provided as a distributed-inference demo.
-> It verifies that OpenDDE can execute the four-GPU context-parallel path,
-> including MSA-enabled inputs, but memory capacity and runtime performance are
-> still being actively optimized. We plan to continue improving this path in
-> collaboration with NVIDIA, including integration and tuning for acceleration
-> libraries such as cuEquivariance where applicable.
-
-Fold-CP distributes token-pair-heavy inference work over four GPUs. Launch it
-with `torchrun` and expose exactly the GPUs you want to use:
+Launching with `torchrun` shards whole inference jobs across GPUs (data
+parallel); every job still runs on a single GPU. For example, four GPUs use:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 torchrun --standalone --nproc_per_node 4 \
   -m runner.batch_inference pred \
-  -i examples/protein_200.json \
-  -o ./output_cp4 \
-  -n opendde_v1 \
-  --use_msa false \
-  --use_template false \
-  --use_rna_msa false \
-  --sample 1 \
-  --step 200 \
-  --cycle 10 \
-  --foldcp_mode distributed \
-  --foldcp_size_dp 1 \
-  --foldcp_size_cp 4
+  -i ./inputs \
+  -o ./output \
+  -n opendde_v2
 ```
-
-Runtime notes:
-
-- `--nproc_per_node 4` must match `--foldcp_size_dp 1` times
-  `--foldcp_size_cp 4`.
-- `--foldcp_size_cp 4` creates a 2 x 2 context-parallel mesh.
-- The same input, model, dtype, cycle, step, sample, MSA, template, and kernel
-  settings should be used when comparing single-GPU and Fold-CP outputs.
-- Outputs are written under the requested `-o/--out_dir` just like normal
-  inference.
-- Optional `--foldcp_metrics_jsonl path/to/metrics.jsonl` records Fold-CP timing
-  and memory metrics.
-
-For single-GPU inference, omit the Fold-CP flags or set
-`--foldcp_mode single --foldcp_size_cp 1`.
 
 Use prepared features:
 
 ```bash
-opendde pred -i examples/examples_with_template/example_9fm7.json \
-  -o ./output -n opendde_v1 \
+python runner/batch_inference.py pred -i examples/cofold/template/example_9fm7.json \
+  -o ./output -n opendde_v2 \
   --use_msa true --use_template true
 
-opendde pred -i examples/examples_with_rna_msa/example_9gmw_2.json \
-  -o ./output -n opendde_v1 \
+python runner/batch_inference.py pred -i examples/cofold/rna_msa/example_9gmw_2.json \
+  -o ./output -n opendde_v2 \
   --use_rna_msa true
 ```
 
-## Optional TFG Guidance
+## Constraints
 
-OpenDDE includes default-off Training-Free Guidance (TFG) for protein-ligand
-runs. TFG refines each sampled trajectory with geometry potentials while keeping
-the requested `--sample` count unchanged.
+`opendde_v2` can be conditioned on distances with the job-level
+`distance_constraint` field; no flag is needed:
 
 ```bash
-opendde pred -i examples/input.json -o ./output -n opendde_v1 \
+python runner/batch_inference.py pred -i examples/constraint/example_constraint_msa.json \
+  -o ./output -n opendde_v2 --use_msa true
+```
+
+The `constraint` field (contacts, epitopes) is applied through TFG guidance,
+below. Usage of both is described in the [README](../README.md#constraints).
+
+## Optional TFG Guidance
+
+OpenDDE includes default-off Training-Free Guidance (TFG). TFG refines each
+sampled trajectory with geometry potentials while keeping the requested
+`--sample` count unchanged.
+
+```bash
+python runner/batch_inference.py pred -i examples/cofold/input.json -o ./output -n opendde_v2 \
   --use_tfg_guidance true
 ```
 
@@ -284,21 +248,43 @@ Outputs are written to:
 <out_dir>/<job_name>/seed_<seed>/predictions/
 ```
 
+## Seeds and reproducibility
+
+Each `(job, seed)` is seeded on its own: `seed_everything(seed)` runs before
+featurization, MSA subsampling draws from the global RNG, and the diffusion
+sampler draws its noise from a dedicated `torch.Generator` seeded with the same
+seed. A prediction therefore depends only on the job and the seed, not on which
+other jobs ran before it in the same JSON or process.
+
 ## Common flags
 
 | Flag | Meaning |
 | --- | --- |
-| `-n`, `--model_name` | Model name. Currently `opendde_v1`. |
+| `-n`, `--model_name` | Model name: `opendde_v2` (default) or `opendde_v1`. |
 | `--load_checkpoint_path` | Explicit checkpoint path. |
 | `--seeds` | Comma-separated seeds, e.g. `101,102`. Overrides the job's `modelSeeds`; if unset, `modelSeeds` are used, or a random seed when both are absent. |
 | `--use_msa` | Use/generate protein MSA features. |
 | `--use_template` | Use/generate template features. |
-| `--use_rna_msa` | Use/generate RNA MSA features. |
+| `--use_rna_msa` | Use/generate RNA MSA features; requires `--use_msa true`. |
 | `--use_tfg_guidance` | Enable Training-Free Guidance. |
-| `--foldcp_mode` | `single` or `distributed`; use `distributed` with `torchrun` for four-GPU Fold-CP inference. |
-| `--foldcp_size_cp` | Number of context-parallel ranks. Four-GPU Fold-CP uses `4`. |
-| `--foldcp_metrics_jsonl` | Optional JSONL path for Fold-CP timing and memory metrics. |
-| `--dtype` | `bf16`, `fp16`, or `fp32`. |
+| `--dtype` | `bf16` or `fp32`. |
+| `--device` | `auto`, `cpu`, or `cuda`; auto uses CUDA when available and otherwise CPU. |
 | `--trimul_kernel`, `--triatt_kernel` | `auto`, `cuequivariance`, or `torch`. |
 
-Run `opendde <command> --help` for the full option list.
+Run `python runner/batch_inference.py <command> --help` for the full option list.
+
+## Cost and precision policy
+
+`pred` defaults to `model.N_cycle=10`, `sample_diffusion.N_step=200`,
+`sample_diffusion.N_sample=5` and `dtype=bf16`. Use `--cycle`, `--step`,
+`--sample` and `--dtype bf16` to trade cost against precision. MSA, template
+and RNA-MSA preprocessing add separate CPU, network and database cost when
+enabled.
+
+With an AMP dtype such as `bf16`, `runner/inference.py::update_inference_configs`
+keeps the most sensitive modules in FP32 for smaller inputs and enables AMP as
+the token count grows:
+
+- `N_token <= 2560`: sample diffusion and confidence head stay in FP32.
+- `2560 < N_token <= 3840`: confidence head uses AMP; sample diffusion stays in FP32.
+- `N_token > 3840`: both sample diffusion and confidence head use AMP.

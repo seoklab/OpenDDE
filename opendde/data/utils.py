@@ -1,6 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 import copy
 import os
-import re
 from collections import defaultdict
 from typing import Optional, Sequence
 
@@ -18,52 +19,17 @@ from opendde.data.constants import (
     STD_RESIDUES,
 )
 from opendde.data.core.ccd import biotite_load_ccd_cif
+from opendde.utils.logger import get_logger
 
+logger = get_logger(__name__)
 
-def get_atom_mask_by_name(
-    atom_array: AtomArray,
-    entity_id: int | None = None,
-    position: int | None = None,
-    atom_name: str | None = None,
-    copy_id: int | None = None,
-) -> np.ndarray:
-    """
-    Get the atom mask of atoms with specific identifiers.
-
-    Args:
-        atom_array (AtomArray): Biotite Atom array.
-        entity_id (int): Entity id.
-        position (int): Residue index of the atom.
-        atom_name (str): Atom name.
-        copy_id (copy_id): A asym chain id in N copies of an entity.
-
-    Returns:
-        np.ndarray: Array of a bool mask.
-    """
-    mask = np.ones(atom_array.shape, dtype=np.bool_)
-
-    if entity_id is not None:
-        mask &= atom_array.label_entity_id == str(entity_id)
-    if position is not None:
-        mask &= atom_array.res_id == int(position)
-    if atom_name is not None:
-        mask &= atom_array.atom_name == str(atom_name)
-    if copy_id is not None:
-        mask &= atom_array.copy_id == int(copy_id)
-    return mask
-
-
-def remove_numbers(s: str) -> str:
-    """
-    Remove numbers from a string.
-
-    Args:
-        s (str): input string
-
-    Returns:
-        str: a string with numbers removed.
-    """
-    return re.sub(r"\d+", "", s)
+_MIN_TERMINAL_C_OXT_DISTANCE = 1.0
+_MAX_TERMINAL_C_OXT_DISTANCE = 1.7
+_MIN_TERMINAL_C_CA_DISTANCE = 1.3
+_MAX_TERMINAL_C_CA_DISTANCE = 1.7
+_MIN_TERMINAL_C_O_DISTANCE = 1.0
+_MAX_TERMINAL_C_O_DISTANCE = 1.5
+_MIN_TERMINAL_O_OXT_DISTANCE = 1.8
 
 
 def int_to_letters(n: int) -> str:
@@ -83,50 +49,6 @@ def int_to_letters(n: int) -> str:
     return result
 
 
-def replace_elem_by_mapping_dict(input_array: np.ndarray, mapping: dict) -> np.ndarray:
-    """
-    Replace each element in input_array with the value in mapping.
-
-    Args:
-        input_array: np.ndarray
-        mapping: a mapping dict
-
-    Returns:
-        np.ndarray: a new array with the same shape as input_array.
-    """
-    k = np.array(list(mapping.keys()))
-    v = np.array(list(mapping.values()))
-
-    sidx = k.argsort()  # k,v from approach #1
-
-    k = k[sidx]
-    v = v[sidx]
-
-    idx = np.searchsorted(k, input_array.ravel()).reshape(input_array.shape)
-    idx[idx == len(k)] = 0
-    mask = k[idx] == input_array
-    out = np.where(mask, v[idx], 0)
-    return out
-
-
-def within_dist(
-    query_atoms: AtomArray, env_atoms: AtomArray, distance: float
-) -> np.ndarray:
-    """get mask of env_atoms within distance to query_atoms
-
-    Args:
-        query_atoms (AtomArray): query_atoms, query_atoms not in env_atoms
-        env_atoms (AtomArray):
-        distance (float): within distance (Å), eg: 5
-
-    Returns:
-        array(bool): a mask of env_atoms, length = len(env_atoms)
-    """
-    cell_list = struc.CellList(env_atoms, cell_size=5)
-    mask_2d = cell_list.get_atoms(query_atoms.coord, radius=distance, as_mask=True)
-    return mask_2d.any(axis=0)
-
-
 def get_inter_residue_bonds(atom_array: AtomArray) -> np.ndarray:
     """get inter residue bonds by checking chain_id and res_id
 
@@ -138,63 +60,15 @@ def get_inter_residue_bonds(atom_array: AtomArray) -> np.ndarray:
     """
     if atom_array.bonds is None:
         return np.empty((0, 2), dtype=int)
-    idx_i = atom_array.bonds._bonds[:, 0]
-    idx_j = atom_array.bonds._bonds[:, 1]
+    bond_array = atom_array.bonds.as_array()
+    idx_i = bond_array[:, 0]
+    idx_j = bond_array[:, 1]
     chain_id_diff = atom_array.chain_id[idx_i] != atom_array.chain_id[idx_j]
     res_id_diff = atom_array.res_id[idx_i] != atom_array.res_id[idx_j]
     diff_mask = chain_id_diff | res_id_diff
-    inter_residue_bonds = atom_array.bonds._bonds[diff_mask]
+    inter_residue_bonds = bond_array[diff_mask]
     inter_residue_bonds = inter_residue_bonds[:, :2]  # remove bond type
     return inter_residue_bonds
-
-
-def get_starts_by(
-    atom_array: AtomArray, by_annot: str, add_exclusive_stop=False
-) -> np.ndarray:
-    """get start indices by given annotation in an AtomArray
-
-    Args:
-        atom_array (AtomArray): Biotite AtomArray
-        by_annot (str): annotation to group by, eg: 'chain_id', 'res_id', 'res_name'
-        add_exclusive_stop (bool, optional): add exclusive stop (len(atom_array)). Defaults to False.
-
-    Returns:
-        np.ndarray: start indices of each group, shape = (n,), eg: [0, 10, 20, 30, 40]
-    """
-    annot = getattr(atom_array, by_annot)
-    # If annotation change, a new start
-    annot_change_mask = annot[1:] != annot[:-1]
-
-    # Convert mask to indices
-    # Add 1, to shift the indices from the end of a residue
-    # to the start of a new residue
-    starts = np.where(annot_change_mask)[0] + 1
-
-    # The first start is not included yet -> Insert '[0]'
-    if add_exclusive_stop:
-        return np.concatenate(([0], starts, [atom_array.array_length()]))
-    else:
-        return np.concatenate(([0], starts))
-
-
-def atom_select(atom_array: AtomArray, select_dict: dict, as_mask=False) -> np.ndarray:
-    """return index of atom_array that match select_dict
-
-    Args:
-        atom_array (AtomArray): Biotite AtomArray
-        select_dict (dict): select dict, eg: {'element': 'C'}
-        as_mask (bool, optional): return mask of atom_array. Defaults to False.
-
-    Returns:
-        np.ndarray: index of atom_array that match select_dict
-    """
-    mask = np.ones(len(atom_array), dtype=bool)
-    for k, v in select_dict.items():
-        mask = mask & (getattr(atom_array, k) == v)
-    if as_mask:
-        return mask
-    else:
-        return np.where(mask)[0]
 
 
 def map_annotations_to_atom_indices(
@@ -285,8 +159,9 @@ def get_ligand_polymer_bond_mask(
     # identify polymer by mol_type (protein, rna, dna, ligand)
     polymer_mask = np.isin(atom_array.mol_type, ["protein", "rna", "dna"])
 
-    idx_i = atom_array.bonds._bonds[:, 0]
-    idx_j = atom_array.bonds._bonds[:, 1]
+    bond_array = atom_array.bonds.as_array()
+    idx_i = bond_array[:, 0]
+    idx_j = bond_array[:, 1]
 
     lig_polymer_bond_indices = np.where(
         (lig_mask[idx_i] & polymer_mask[idx_j])
@@ -296,7 +171,7 @@ def get_ligand_polymer_bond_mask(
         # no ligand-polymer bonds
         lig_polymer_bonds = np.empty((0, 3)).astype(int)
     else:
-        lig_polymer_bonds = atom_array.bonds._bonds[
+        lig_polymer_bonds = bond_array[
             lig_polymer_bond_indices
         ]  # np.array([[atom1, atom2, bond_order]...])
     return lig_polymer_bonds
@@ -340,6 +215,153 @@ def save_atoms_to_cif(
     )
 
 
+def _local_coordinate_frame(
+    carbon: np.ndarray,
+    alpha_carbon: np.ndarray,
+    oxygen: np.ndarray,
+) -> np.ndarray | None:
+    """Build an orthonormal frame for one peptide carbonyl group."""
+
+    ca_axis = alpha_carbon - carbon
+    ca_norm = np.linalg.norm(ca_axis)
+    if not np.isfinite(ca_norm) or ca_norm < 1e-6:
+        return None
+    ca_axis = ca_axis / ca_norm
+
+    oxygen_axis = oxygen - carbon
+    oxygen_axis -= np.dot(oxygen_axis, ca_axis) * ca_axis
+    oxygen_norm = np.linalg.norm(oxygen_axis)
+    if not np.isfinite(oxygen_norm) or oxygen_norm < 1e-6:
+        return None
+    oxygen_axis = oxygen_axis / oxygen_norm
+
+    normal_axis = np.cross(ca_axis, oxygen_axis)
+    return np.column_stack((ca_axis, oxygen_axis, normal_axis))
+
+
+def _repair_terminal_oxt_coordinates(atom_array: AtomArray) -> int:
+    """Rebuild chemically invalid OXT coordinates at free protein C termini."""
+
+    annotations = set(atom_array.get_annotation_categories())
+    if not {"mol_type", "ref_pos"}.issubset(annotations):
+        return 0
+
+    chain_ids = (
+        atom_array.label_asym_id
+        if "label_asym_id" in annotations
+        else atom_array.chain_id
+    )
+    ref_mask = atom_array.ref_mask if "ref_mask" in annotations else None
+    bonds = atom_array.bonds.as_array() if atom_array.bonds is not None else None
+    repaired = 0
+
+    for chain_id in np.unique(chain_ids[atom_array.mol_type == "protein"]):
+        chain_mask = (chain_ids == chain_id) & (atom_array.mol_type == "protein")
+        terminal_res_id = np.max(atom_array.res_id[chain_mask])
+        terminal_mask = chain_mask & (atom_array.res_id == terminal_res_id)
+
+        atom_matches = {
+            atom_name: np.flatnonzero(
+                terminal_mask & (atom_array.atom_name == atom_name)
+            )
+            for atom_name in ("CA", "C", "O", "OXT")
+        }
+        if any(len(indices) != 1 for indices in atom_matches.values()):
+            continue
+        atom_indices = {name: indices[0] for name, indices in atom_matches.items()}
+
+        if bonds is not None:
+            has_external_bond = False
+            for atom_index in (
+                atom_indices["C"],
+                atom_indices["O"],
+                atom_indices["OXT"],
+            ):
+                atom_bonds = bonds[np.any(bonds[:, :2] == atom_index, axis=1), :2]
+                bonded_indices = atom_bonds[atom_bonds != atom_index]
+                if np.any(~terminal_mask[bonded_indices]):
+                    has_external_bond = True
+                    break
+            if has_external_bond:
+                continue
+
+        required_indices = np.array(
+            [
+                atom_indices["C"],
+                atom_indices["CA"],
+                atom_indices["O"],
+                atom_indices["OXT"],
+            ]
+        )
+        if ref_mask is not None and not np.all(ref_mask[required_indices]):
+            continue
+
+        pred_coordinates = atom_array.coord[required_indices]
+        ref_coordinates = atom_array.ref_pos[required_indices]
+        if not np.all(np.isfinite(ref_coordinates)):
+            continue
+        if not np.all(np.isfinite(pred_coordinates[:3])):
+            logger.warning(
+                "Skipped terminal OXT repair for chain %s residue %s because "
+                "the predicted C/CA/O coordinates are not finite",
+                chain_id,
+                terminal_res_id,
+            )
+            continue
+
+        c_oxt_distance = np.linalg.norm(pred_coordinates[3] - pred_coordinates[0])
+        o_oxt_distance = np.linalg.norm(pred_coordinates[3] - pred_coordinates[2])
+        if (
+            np.isfinite(c_oxt_distance)
+            and _MIN_TERMINAL_C_OXT_DISTANCE
+            <= c_oxt_distance
+            <= _MAX_TERMINAL_C_OXT_DISTANCE
+            and np.isfinite(o_oxt_distance)
+            and o_oxt_distance >= _MIN_TERMINAL_O_OXT_DISTANCE
+        ):
+            continue
+
+        c_ca_distance = np.linalg.norm(pred_coordinates[1] - pred_coordinates[0])
+        c_o_distance = np.linalg.norm(pred_coordinates[2] - pred_coordinates[0])
+        if not (
+            _MIN_TERMINAL_C_CA_DISTANCE <= c_ca_distance <= _MAX_TERMINAL_C_CA_DISTANCE
+            and _MIN_TERMINAL_C_O_DISTANCE <= c_o_distance <= _MAX_TERMINAL_C_O_DISTANCE
+        ):
+            logger.warning(
+                "Skipped terminal OXT repair for chain %s residue %s because "
+                "the predicted C-CA/C-O distances are invalid (%.3f/%.3f A)",
+                chain_id,
+                terminal_res_id,
+                c_ca_distance,
+                c_o_distance,
+            )
+            continue
+
+        pred_frame = _local_coordinate_frame(*pred_coordinates[:3])
+        ref_frame = _local_coordinate_frame(*ref_coordinates[:3])
+        if pred_frame is None or ref_frame is None:
+            continue
+
+        ref_c_oxt = ref_coordinates[3] - ref_coordinates[0]
+        ref_c_oxt_distance = np.linalg.norm(ref_c_oxt)
+        ref_o_oxt_distance = np.linalg.norm(ref_coordinates[3] - ref_coordinates[2])
+        if not (
+            _MIN_TERMINAL_C_OXT_DISTANCE
+            <= ref_c_oxt_distance
+            <= _MAX_TERMINAL_C_OXT_DISTANCE
+            and ref_o_oxt_distance >= _MIN_TERMINAL_O_OXT_DISTANCE
+        ):
+            continue
+
+        rotation = pred_frame @ ref_frame.T
+        atom_array.coord[atom_indices["OXT"]] = (
+            pred_coordinates[0] + rotation @ ref_c_oxt
+        )
+        repaired += 1
+
+    return repaired
+
+
 def save_structure_cif(
     atom_array: AtomArray,
     pred_coordinate: torch.Tensor,
@@ -351,6 +373,10 @@ def save_structure_cif(
     """
     Save the predicted structure to a CIF file.
 
+    Before serialization, chemically invalid OXT coordinates at free protein
+    C termini are rebuilt from the CCD reference geometry when the predicted
+    C/CA/O anchor geometry is valid. Caller-owned coordinates are not modified.
+
     Args:
         atom_array (AtomArray): The original AtomArray containing the structure.
         pred_coordinate (torch.Tensor): The predicted coordinates for the structure.
@@ -360,8 +386,15 @@ def save_structure_cif(
         save_wo_unresolved (bool): Whether to save a version without unresolved atoms. Defaults to False.
     """
     pred_atom_array = copy.deepcopy(atom_array)
-    pred_pose = pred_coordinate.cpu().numpy()
+    pred_pose = pred_coordinate.detach().cpu().numpy().copy()
     pred_atom_array.coord = pred_pose
+    repaired_oxt_count = _repair_terminal_oxt_coordinates(pred_atom_array)
+    if repaired_oxt_count:
+        logger.warning(
+            "Rebuilt %d invalid terminal OXT coordinate(s) before saving %s",
+            repaired_oxt_count,
+            output_fpath,
+        )
     save_atoms_to_cif(
         output_fpath,
         pred_atom_array,
@@ -410,8 +443,9 @@ def get_lig_lig_bonds(
         lig_mask = atom_array.mol_type == "ligand"
 
     chain_res_id = np.vstack((atom_array.label_asym_id, atom_array.res_id)).T
-    idx_i = atom_array.bonds._bonds[:, 0]
-    idx_j = atom_array.bonds._bonds[:, 1]
+    bond_array = atom_array.bonds.as_array()
+    idx_i = bond_array[:, 0]
+    idx_j = bond_array[:, 1]
 
     ligand_ligand_bond_indices = np.where(
         (lig_mask[idx_i] & lig_mask[idx_j])
@@ -422,7 +456,7 @@ def get_lig_lig_bonds(
         # no ligand-polymer bonds
         lig_polymer_bonds = np.empty((0, 3)).astype(int)
     else:
-        lig_polymer_bonds = atom_array.bonds._bonds[ligand_ligand_bond_indices]
+        lig_polymer_bonds = bond_array[ligand_ligand_bond_indices]
     return lig_polymer_bonds
 
 
@@ -695,7 +729,7 @@ class CIFWriter:
         if not include_bonds:
             # https://github.com/biotite-dev/biotite/pull/804
             inter_bonds = pdbx.convert._filter_bonds(atom_array, "inter")
-            atom_array.bonds._bonds = inter_bonds
+            atom_array.bonds = struc.BondList(atom_array.array_length(), inter_bonds)
 
         pdbx.set_structure(cif, atom_array, include_bonds=include_bonds)
         block = cif.block
@@ -714,77 +748,6 @@ class CIFWriter:
         if "label_entity_id" in atom_array.get_annotation_categories():
             atom_site["label_entity_id"] = atom_array.label_entity_id
         cif.write(output_path)
-
-    @staticmethod
-    def to_mmcif_string(
-        atom_array: AtomArray,
-        entity_poly_type: dict[str, str] | None = None,
-        entry_id: str | None = None,
-        include_bonds: bool = False,
-    ) -> str:
-        """
-        Convert the AtomArray to an mmCIF format string.
-
-        Parameters
-        ----------
-        atom_array : AtomArray
-            The structure to convert.
-        entity_poly_type : dict[str, str], optional
-            A dictionary mapping entity IDs to their polymer types.
-        entry_id : str, optional
-            The value of "_entry.id" in the CIF.
-        include_bonds : bool, optional
-            Whether to include bonds in the output. Default is False.
-
-        Returns
-        -------
-        str
-            The mmCIF-formatted string representation of the structure.
-
-        Raises
-        ------
-        ValueError
-            If entry_id is not provided.
-        """
-        if entry_id is None:
-            raise ValueError("entry_id must be provided.")
-
-        block_dict = {"entry": pdbx.CIFCategory({"id": entry_id})}
-        if entity_poly_type:
-            block_dict.update(
-                CIFWriter.get_entity_poly_and_entity_poly_seq_block(
-                    atom_array=atom_array, entity_poly_type=entity_poly_type
-                )
-            )
-
-        block = pdbx.CIFBlock(block_dict)
-        cif = pdbx.CIFFile({entry_id: block})  # Use a default block name
-        pdbx.set_structure(cif, atom_array, include_bonds=include_bonds)
-
-        block = cif.block
-        atom_site = block.get("atom_site")
-
-        if atom_site.get("occupancy") is None:
-            atom_site["occupancy"] = np.ones(len(atom_array), dtype=float)
-
-        atom_site["label_entity_id"] = atom_array.label_entity_id
-
-        mmcif_string = cif.serialize()
-        return mmcif_string
-
-
-def remove_digits_from_label_asym_id(atom_array: AtomArray) -> AtomArray:
-    """
-    Remove digits from the label_asym_id.
-    The numerical part of "label_asym_id" is added by Meson during data processing,
-    with the purpose of distinguishing unique chains within the bioassembly.
-
-    atom_array: AtomArray object with "label_asym_id" attribute.
-
-    Returns: AtomArray object with "label_asym_id" attribute updated.
-    """
-    atom_array.label_asym_id = np.vectorize(remove_numbers)(atom_array.label_asym_id)
-    return atom_array
 
 
 def make_dummy_feature(
@@ -863,6 +826,14 @@ def make_dummy_feature(
         features_dict["template_unit_vector"] = torch.zeros(
             feat_shape["template_unit_vector"], dtype=torch.float32
         )
+        # Distinct negative ids: dummy templates never share a coordinate frame.
+        features_dict["template_visibility_id"] = -1 - torch.arange(
+            int(torch.tensor(feat_shape["template_visibility_id"]).prod()),
+            dtype=torch.long,
+        ).reshape(feat_shape["template_visibility_id"])
+        features_dict["template_token_mask"] = torch.zeros(
+            feat_shape["template_token_mask"], dtype=torch.bool
+        )
     if features_dict["msa"].dim() < 2:
         raise ValueError(f"msa must be 2D, get shape: {features_dict['msa'].shape}")
     return features_dict
@@ -889,6 +860,7 @@ IntDataList = [
     "ref_space_uid",
     "template_restype",
     "template_aatype",
+    "template_visibility_id",
     "atom_to_token_idx",
     "atom_to_tokatom_idx",
     "template_atom_mask",
@@ -955,6 +927,8 @@ def get_data_shape_dict(
         "template_backbone_frame_mask": (num_templ, num_token, num_token),
         "template_distogram": (num_templ, num_token, num_token, 39),
         "template_unit_vector": (num_templ, num_token, num_token, 3),
+        "template_visibility_id": (num_templ, num_token),
+        "template_token_mask": (num_templ, num_token),
         # Bond features
         "token_bonds": (num_token, num_token),
         "is_protein": (num_atom,),  # Atom level, not token level
@@ -975,6 +949,7 @@ def get_data_shape_dict(
         "atom_to_token_idx": (num_atom,),  # after crop
         "atom_to_tokatom_idx": (num_atom,),  # after crop
         "pae_rep_atom_mask": (num_atom,),  # same as "pae_rep_atom_mask" in label_dict
+        "is_distillation": (1,),
     }
 
     # Label
@@ -1184,3 +1159,23 @@ def pad_to(arr: np.ndarray, shape: tuple, **kwargs) -> np.ndarray:
                 )
     padded_arr = np.pad(arr, pad_width=num_pad, **kwargs)
     return padded_arr
+
+
+def mse_to_met(atom_array: AtomArray) -> AtomArray:
+    """
+    Ref: AlphaFold3 SI chapter 2.1
+    MSE residues are converted to MET residues.
+
+    Args:
+        atom_array (AtomArray): Biotite AtomArray object.
+
+    Returns:
+        AtomArray: Biotite AtomArray object after converted MSE to MET.
+    """
+    mse = atom_array.res_name == "MSE"
+    se = mse & (atom_array.atom_name == "SE")
+    atom_array.atom_name[se] = "SD"
+    atom_array.element[se] = "S"
+    atom_array.res_name[mse] = "MET"
+    atom_array.hetero[mse] = False
+    return atom_array

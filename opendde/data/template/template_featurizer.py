@@ -1,9 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 import dataclasses
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Mapping, Optional, Sequence, TypeAlias
 
 import numpy as np
 from biotite.structure import AtomArray
-from typing_extensions import Self, TypeAlias
 
 from opendde.data.constants import (
     DNA_CHAIN,
@@ -11,7 +12,10 @@ from opendde.data.constants import (
     PROTEIN_CHAIN,
     RNA_CHAIN,
 )
-from opendde.data.msa.msa_utils import map_to_standard
+from opendde.data.msa.msa_utils import (
+    get_safe_entity_id_for_template_copy,
+    map_to_standard,
+)
 from opendde.data.template.template_parser import HHRParser, HmmsearchA3MParser
 from opendde.data.template.template_utils import (
     TEMPLATE_FEATURES,
@@ -150,15 +154,6 @@ class Templates:
     # atom_mask: [num_templates, num_res, 24]
     atom_mask: np.ndarray
 
-    @classmethod
-    def from_data_dict(cls, batch: BatchDict) -> Self:
-        """Construct instance from a data dictionary."""
-        return cls(
-            aatype=batch["template_aatype"],
-            atom_positions=batch["template_atom_positions"],
-            atom_mask=batch["template_atom_mask"],
-        )
-
     def as_data_dict(self) -> BatchDict:
         """Convert to a standard data dictionary."""
         return {
@@ -224,18 +219,6 @@ def _reduce_template_features(
     return {k: v[keep_mask] for k, v in template_features.items() if k in fields}
 
 
-def get_safe_entity_id_for_template_copy(
-    bioassembly: Mapping[int, Mapping[str, Any]],
-) -> List[str]:
-    """Identifies entity IDs that have consistent sequences across all chains."""
-    eid_to_seqs = {}
-    for aid, info in bioassembly.items():
-        eid = info["entity_id"]
-        seq = info["sequence"]
-        eid_to_seqs.setdefault(eid, set()).add(seq)
-    return [eid for eid, seqs in eid_to_seqs.items() if len(seqs) == 1]
-
-
 class InferenceTemplateFeaturizer:
     """Simplified featurizer for inference, leveraging the same assembly logic."""
 
@@ -256,7 +239,7 @@ class InferenceTemplateFeaturizer:
             online_template_featurizer: Featurizer for processing template hits.
 
         Returns:
-            Dictionary of template features.
+            Dictionary of template features; empty if no chain has a template.
         """
         if use_template:
             logger.info("Building template features for inference")
@@ -285,6 +268,8 @@ class InferenceTemplateFeaturizer:
             elif "ligand" in info:
                 count, ctype = info["ligand"]["count"], LIGAND_CHAIN_TYPES
                 seq = "X" * (atom_array.asym_id_int == curr_asym_id).sum()
+            elif "ion" in info:
+                count, ctype = info["ion"]["count"], LIGAND_CHAIN_TYPES
 
             templates = []
             if t_path and use_template and online_template_featurizer:
@@ -312,14 +297,27 @@ class InferenceTemplateFeaturizer:
 
             for i in range(count):
                 aid = curr_asym_id + i
+                chain_seq = seq
+                if "ion" in info:
+                    chain_seq = "X" * np.count_nonzero(
+                        (atom_array.asym_id_int == aid)
+                        & atom_array.centre_atom_mask.astype(bool)
+                    )
                 template_meta_infos[aid] = {
                     "entity_id": eid,
                     "chain_id": atom_array.chain_id[atom_array.asym_id_int == aid][0],
-                    "sequence": seq,
+                    "sequence": chain_seq,
                     "chain_entity_type": ctype,
                     "templates": templates,
                 }
             curr_asym_id += count
+
+        # Without any real template (always so for use_template=False) return no
+        # features: InferenceFeaturizer then builds the dummy template features,
+        # the 4 empty templates (aatype 31, token mask False) training feeds.
+        # Assembling "empty" ones here pads aatype with 0 and drops the token mask.
+        if not any(info["templates"] for info in template_meta_infos.values()):
+            return {}
 
         # Coordinate mapping
         ca = atom_array[atom_array.centre_atom_mask.astype(bool)]

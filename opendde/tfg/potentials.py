@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 # Copyright 2024 ByteDance and/or its affiliates.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -31,11 +33,16 @@ Internally we compute values and Jacobians for basic geometric primitives
 """
 
 import math
+import os
 from typing import Any, Optional
 
 import torch
 
 from opendde.data.constants import rdkit_vdws
+from opendde.tfg.rigid_core import triton_available
+from opendde.utils.logger import get_logger
+
+logger = get_logger(__name__)
 
 CLASS_REGISTRY: dict[str, type] = {}
 
@@ -68,24 +75,16 @@ def register(cls):
 class Potential:
     """Base class of all potentials.
 
-    Subclasses implement `_eval(...)` to compute energy, and may implement
-    `_project(...)` to provide a projection-like coordinate correction.
+    Subclasses list their parameters with default values in `DEFAULTS`,
+    implement `_eval(...)` to compute energy, and may implement `_project(...)`
+    to provide a projection-like coordinate correction.
     """
 
-    def __init__(
-        self,
-        default_params: Optional[dict[str, Any]] = None,
-    ):
-        self._default_params = default_params
+    DEFAULTS: dict[str, Any] = {}
 
     def _resolve_params(self, params: Optional[dict[str, Any]]) -> dict[str, Any]:
         """Merge default parameters with runtime parameters."""
-        res = {}
-        if self._default_params is not None:
-            res.update(self._default_params)
-        if params is not None:
-            res.update(params)
-        return res
+        return {**self.DEFAULTS, **(params or {})}
 
     def _eval(
         self,
@@ -527,14 +526,10 @@ def _solve_constraint_projection(
     return delta.reshape(*coords.shape)
 
 
-def _zeros_energy(coords: torch.Tensor) -> torch.Tensor:
-    """Return a zero energy tensor matching the batch shape."""
-    return torch.zeros(coords.shape[:-2], device=coords.device, dtype=coords.dtype)
-
-
-def _zeros_energy_and_grad(coords: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return `(0 energy, 0 gradients)` with shapes matching `coords`."""
-    return _zeros_energy(coords), torch.zeros_like(coords)
+def _no_energy(coords: torch.Tensor, need_grad: bool):
+    """Zero energy (and zero gradients) for a term with nothing to evaluate."""
+    energy = torch.zeros(coords.shape[:-2], device=coords.device, dtype=coords.dtype)
+    return (energy, torch.zeros_like(coords)) if need_grad else energy
 
 
 def _sum_energy(e: torch.Tensor) -> torch.Tensor:
@@ -542,6 +537,14 @@ def _sum_energy(e: torch.Tensor) -> torch.Tensor:
     if e.ndim == 0:
         return e
     return e.sum(dim=-1)
+
+
+def _energy_result(coords, idx, e, grad_value, dE, need_grad: bool):
+    """The summed energy and, with need_grad, the atom gradients of per-constraint
+    energies e whose derivative is dE along the constraint Jacobian grad_value."""
+    if not need_grad:
+        return _sum_energy(e)
+    return _sum_energy(e), _aggregate_atom_gradients(coords, idx, grad_value, dE)
 
 
 # -----------------------------------------------------------------------------
@@ -560,19 +563,13 @@ class InterchainBondPotential(Potential):
         - `buffer`: maximum allowed distance for these bonds (same unit as `coords`).
     """
 
-    def __init__(self, default_params: Optional[dict[str, Any]] = None):
-        defaults = {"buffer": 2.0}
-        if default_params is not None:
-            defaults.update(default_params)
-        super().__init__(defaults)
+    DEFAULTS = {"buffer": 2.0}
 
     def _eval(self, coords, feats, params, need_grad: bool):
         """Compute energy (and optionally gradients) for inter-chain bonds."""
         idx = feats["interchain_bond_index"]
         if idx.numel() == 0:
-            return (
-                _zeros_energy_and_grad(coords) if need_grad else _zeros_energy(coords)
-            )
+            return _no_energy(coords, need_grad)
 
         value, grad_value = _distance_value_and_grad(coords, idx, need_grad)
 
@@ -584,10 +581,61 @@ class InterchainBondPotential(Potential):
             dtype=value.dtype,
         )
         e, dE = _flat_bottom_linear(value, k, None, upper)
-        if not need_grad:
-            return _sum_energy(e)
-        grad_atom = _aggregate_atom_gradients(coords, idx, grad_value, dE)
-        return _sum_energy(e), grad_atom
+        return _energy_result(coords, idx, e, grad_value, dE, need_grad)
+
+
+@register
+class UserDistanceRestraintPotential(Potential):
+    """User-specified pairwise distance flat-bottom restraints (e.g. Ab–Ag epitope
+    contacts).
+
+    Expected `feats`:
+        - `user_distance_restraint_index`: `[2, M]` atom-pair indices.
+        - `user_distance_restraint_lower_bound`: `[M]` lower bounds in Å.
+        - `user_distance_restraint_upper_bound`: `[M]` upper bounds in Å.
+
+    Unlike `PairwiseDistancePotential`, this term does **not** apply VDW clamping
+    or bond/angle/clash state machines — bounds are used as given.
+    """
+
+    def _eval(self, coords, feats, params, need_grad: bool):
+        """Compute energy (and optionally gradients) for user distance restraints."""
+        idx = feats["user_distance_restraint_index"]
+        if idx.numel() == 0:
+            return _no_energy(coords, need_grad)
+
+        lower = feats["user_distance_restraint_lower_bound"].to(
+            device=coords.device, dtype=coords.dtype
+        )
+        upper = feats["user_distance_restraint_upper_bound"].to(
+            device=coords.device, dtype=coords.dtype
+        )
+        value, grad_value = _distance_value_and_grad(coords, idx, need_grad)
+
+        k = torch.ones_like(value)
+        e, dE = _flat_bottom_parabolic(value, k, lower, upper)
+        return _energy_result(coords, idx, e, grad_value, dE, need_grad)
+
+    def _project(self, coords, feats, params):
+        """Project violating pairs back into their [lower, upper] interval."""
+        idx = feats["user_distance_restraint_index"]
+        if idx.numel() == 0:
+            return torch.zeros_like(coords)
+
+        lower = feats["user_distance_restraint_lower_bound"].to(
+            device=coords.device, dtype=coords.dtype
+        )
+        upper = feats["user_distance_restraint_upper_bound"].to(
+            device=coords.device, dtype=coords.dtype
+        )
+        value, grad_value = _distance_value_and_grad(coords, idx, True)
+        mask_lb = value < lower
+        mask_ub = value > upper
+        mask = mask_lb | mask_ub
+        if mask.sum() == 0:
+            return torch.zeros_like(coords)
+        v = value - torch.where(mask_lb, lower, upper)
+        return _solve_constraint_projection(coords, idx, v, grad_value, mask)
 
 
 @register
@@ -610,12 +658,9 @@ class PairwiseDistancePotential(Potential):
         - `bond_buffer`, `angle_buffer`, `clash_buffer`: relative slack factors.
     """
 
-    def __init__(self, default_params: Optional[dict[str, Any]] = None):
-        defaults = {"bond_buffer": 0.05, "angle_buffer": 0.05, "clash_buffer": 0.05}
-        if default_params is not None:
-            defaults.update(default_params)
-        super().__init__(defaults)
+    DEFAULTS = {"bond_buffer": 0.05, "angle_buffer": 0.05, "clash_buffer": 0.05}
 
+    def __init__(self):
         # Cache static per-sample tensors (depends only on feats).
         self._cache_key = None
         self._cached_state_code = None  # int64 [M]
@@ -748,18 +793,13 @@ class PairwiseDistancePotential(Potential):
         """Compute energies (and optionally gradients) for all constrained pairs."""
         idx, lower, upper = self._get_distance_bounds(feats, params)
         if idx.numel() == 0:
-            return (
-                _zeros_energy_and_grad(coords) if need_grad else _zeros_energy(coords)
-            )
+            return _no_energy(coords, need_grad)
 
         value, grad_value = _distance_value_and_grad(coords, idx, need_grad)
 
         k = torch.ones_like(value)
         e, dE = _flat_bottom_parabolic(value, k, lower, upper)
-        if not need_grad:
-            return _sum_energy(e)
-        grad_atom = _aggregate_atom_gradients(coords, idx, grad_value, dE)
-        return _sum_energy(e), grad_atom
+        return _energy_result(coords, idx, e, grad_value, dE, need_grad)
 
     def _project_masked(self, coords, idx, lower, upper, idx_mask):
         idx = idx[..., idx_mask]
@@ -777,7 +817,8 @@ class PairwiseDistancePotential(Potential):
         return _solve_constraint_projection(coords, idx, v, grad_value, mask)
 
     def _project(self, coords, feats, params):
-        """Project on bond-distance and angle-distance pairs back into their [lower, upper] interval."""
+        """Project on bond-distance and angle-distance pairs back into their [lower, upper]
+        interval."""
         idx = feats["pairwise_distance_index"]
         idx, lower, upper = self._get_distance_bounds(feats, params)
         bond_mask = feats["pairwise_distance_is_bond"].bool()
@@ -809,20 +850,14 @@ class StereoBondPotential(Potential):
         - `buffer`: tolerance in radians.
     """
 
-    def __init__(self, default_params: Optional[dict[str, Any]] = None):
-        defaults = {"buffer": 0.52360}
-        if default_params is not None:
-            defaults.update(default_params)
-        super().__init__(defaults)
+    DEFAULTS = {"buffer": 0.52360}
 
     def _eval(self, coords, feats, params, need_grad: bool):
         """Compute the stereo-bond penalty energy (and optionally gradients)."""
         idx = feats["stereo_bond_index"]
         orient = feats["stereo_bond_orientation"].to(coords.dtype)
         if idx.numel() == 0:
-            return (
-                _zeros_energy_and_grad(coords) if need_grad else _zeros_energy(coords)
-            )
+            return _no_energy(coords, need_grad)
 
         value, grad_value = _abs_dihedral_value_and_grad(coords, idx, need_grad)
         lower = torch.where(
@@ -838,11 +873,7 @@ class StereoBondPotential(Potential):
 
         k = torch.ones_like(value)
         e, dE = _flat_bottom_linear(value, k, lower, upper)
-        e_sum = _sum_energy(e)
-        if not need_grad:
-            return e_sum
-        grad_atom = _aggregate_atom_gradients(coords, idx, grad_value, dE)
-        return e_sum, grad_atom
+        return _energy_result(coords, idx, e, grad_value, dE, need_grad)
 
 
 @register
@@ -859,19 +890,13 @@ class ChiralAtomPotential(Potential):
     constraint projection.
     """
 
-    def __init__(self, default_params: Optional[dict[str, Any]] = None):
-        defaults = {"buffer": 0.34906, "scale_x": True}
-        if default_params is not None:
-            defaults.update(default_params)
-        super().__init__(defaults)
+    DEFAULTS = {"buffer": 0.34906, "scale_x": True}
 
     def _eval(self, coords, feats, params, need_grad: bool):
         """Compute chirality penalty energy (and optionally gradients)."""
         idx = feats["chiral_index"]
         if idx.numel() == 0:
-            return (
-                _zeros_energy_and_grad(coords) if need_grad else _zeros_energy(coords)
-            )
+            return _no_energy(coords, need_grad)
 
         orient = feats["chiral_orientation"]
         value, grad_value = _dihedral_value_and_grad(coords, idx, need_grad)
@@ -888,11 +913,7 @@ class ChiralAtomPotential(Potential):
         )
         k = torch.ones_like(value)
         e, dE = _flat_bottom_linear(value, k, lower, upper)
-        e_sum = _sum_energy(e)
-        if not need_grad:
-            return e_sum
-        grad_atom = _aggregate_atom_gradients(coords, idx, grad_value, dE)
-        return e_sum, grad_atom
+        return _energy_result(coords, idx, e, grad_value, dE, need_grad)
 
     def _project(self, coords, feats, params):
         """Project violated chirality constraints using a linearized solver.
@@ -915,7 +936,7 @@ class ChiralAtomPotential(Potential):
             return torch.zeros_like(coords)
         delta_x = _solve_constraint_projection(coords, idx, value, grad_value, mask)
 
-        if bool(params.get("scale_x", True)):
+        if bool(params["scale_x"]):
             # Apply a chain-wise rescaling so that the radius of gyration of
             # affected atoms remain unchanged
             device = coords.device
@@ -993,20 +1014,14 @@ class PlanarImproperPotential(Potential):
         - `buffer`: tolerance in radians.
     """
 
-    def __init__(self, default_params: Optional[dict[str, Any]] = None):
-        defaults = {"buffer": 0.1309}
-        if default_params is not None:
-            defaults.update(default_params)
-        super().__init__(defaults)
+    DEFAULTS = {"buffer": 0.1309}
 
     def _eval(self, coords, feats, params, need_grad: bool):
         """Compute planarity penalty energy (and optionally gradients)."""
         idx = feats["planar_improper_index"]
         is_carbonyl = feats["planar_improper_is_carbonyl"].to(coords.dtype)
         if idx.numel() == 0:
-            return (
-                _zeros_energy_and_grad(coords) if need_grad else _zeros_energy(coords)
-            )
+            return _no_energy(coords, need_grad)
 
         energy, grad = _planar_improper_value_and_grad(coords, idx, need_grad)
         k = torch.ones_like(is_carbonyl)
@@ -1030,19 +1045,13 @@ class LinearBondPotential(Potential):
         - `buffer`: tolerance in radians; enforce angle >= pi - buffer.
     """
 
-    def __init__(self, default_params: Optional[dict[str, Any]] = None):
-        defaults = {"buffer": 0.08726646259}
-        if default_params is not None:
-            defaults.update(default_params)
-        super().__init__(defaults)
+    DEFAULTS = {"buffer": 0.08726646259}
 
     def _eval(self, coords, feats, params, need_grad: bool):
         """Compute linear-angle penalty energy (and optionally gradients)."""
         idx = feats["linear_triple_bond_index"]
         if idx.numel() == 0:
-            return (
-                _zeros_energy_and_grad(coords) if need_grad else _zeros_energy(coords)
-            )
+            return _no_energy(coords, need_grad)
 
         value, grad_value = _angle_value_and_grad(coords, idx, need_grad)
         k = torch.ones_like(value)
@@ -1053,11 +1062,7 @@ class LinearBondPotential(Potential):
             dtype=value.dtype,
         )
         e, dE = _flat_bottom_linear(value, k, lower, None)
-        e_sum = _sum_energy(e)
-        if not need_grad:
-            return e_sum
-        grad_atom = _aggregate_atom_gradients(coords, idx, grad_value, dE)
-        return e_sum, grad_atom
+        return _energy_result(coords, idx, e, grad_value, dE, need_grad)
 
 
 @register
@@ -1077,9 +1082,7 @@ class ExperimentalTorsionPotential(Potential):
         """Compute torsion energy (and optionally gradients)."""
         idx = feats["experimental_torsion_index"]
         if idx.numel() == 0:
-            return (
-                _zeros_energy_and_grad(coords) if need_grad else _zeros_energy(coords)
-            )
+            return _no_energy(coords, need_grad)
 
         force_constants = feats["experimental_torsion_force_constant"]
         signs = feats["experimental_torsion_sign"]
@@ -1144,12 +1147,9 @@ class VinaStericPotential(Potential):
           `dist < r_eq * (1 - buffer)` are evaluated to reduce O(N^2) cost.
     """
 
-    def __init__(self, default_params: Optional[dict[str, Any]] = None):
-        defaults = {"buffer": 0.225}
-        if default_params is not None:
-            defaults.update(default_params)
-        super().__init__(defaults)
+    DEFAULTS = {"buffer": 0.225}
 
+    def __init__(self):
         # Cache collision candidates since they depend only on `feats` (static
         # per sample across diffusion steps) and are expensive to rebuild.
         self._cache_key = None
@@ -1196,16 +1196,13 @@ class VinaStericPotential(Potential):
 
         # This term is inter-chain only. If there is a single chain, early-exit
         # to avoid constructing O(N^2) candidate pairs.
-        if n_atoms == 0:
+        # No atoms, or all of them on one chain: there is no inter-chain pair.
+        if n_atoms == 0 or torch.all(c_map == c_map[..., :1]):
             return _cache_and_return(
-                torch.empty((2, 0), device=device, dtype=torch.long),
-                torch.empty((0,), device=device, dtype=torch.float32),
-            )
-        # If all atoms map to the same chain id, there is no inter-chain pair.
-        if torch.all(c_map == c_map[..., :1]):
-            return _cache_and_return(
-                torch.empty((2, 0), device=device, dtype=torch.long),
-                torch.empty((0,), device=device, dtype=torch.float32),
+                (
+                    torch.empty((2, 0), device=device, dtype=torch.long),
+                    torch.empty((0,), device=device, dtype=torch.float32),
+                )
             )
 
         n_chains = int(c_map.max().item()) + 1
@@ -1298,13 +1295,100 @@ class VinaStericPotential(Potential):
         out = (sel_idx, r_eq)
         return _cache_and_return(out)
 
+    # ---- accelerated path (OPENDDE_VINA_FAST=auto|off|on|check) ----
+    def _fast_object(self, feats, device):
+        """vina_steric_kernel.PairPotential for this sample (static groups / radii / allowed pairs), cached like the candidate list."""
+        key = self._cache_key_from_feats(feats)
+        if (
+            getattr(self, "_fast_key", None) == key
+            and getattr(self, "_fast_val", None) is not None
+        ):
+            return self._fast_val
+        from opendde.tfg import vina_steric_kernel as steric_kernel
+
+        if not steric_kernel.norm_order_matches():
+            raise RuntimeError(
+                "torch.linalg.norm order differs from the one the fast pair kernel reproduces; dense path"
+            )
+        c_map = feats["asym_id"][..., feats["atom_to_token_idx"]]
+        group = c_map.to(device=device, dtype=torch.long)
+        n_groups = int(group.max().item()) + 1
+        if n_groups > 31:
+            raise ValueError("more than 31 chains: fast pair potential unsupported")
+        r = _get_vdw_radii_128(device)[feats["ref_element"].argmax(dim=-1)].to(
+            torch.float32
+        )
+        allowed = ~torch.eye(n_groups, dtype=torch.bool, device=device)
+        b_idx = feats.get("interchain_bond_index")
+        if b_idx is not None and b_idx.numel() > 0:
+            ca, cb = group[b_idx[0]], group[b_idx[1]]
+            allowed[ca, cb] = False
+            allowed[cb, ca] = False
+        obj = steric_kernel.PairPotential(group, r, allowed, buffer=0.225)
+        self._fast_key, self._fast_val = key, obj
+        return obj
+
+    def _eval_fast(self, coords, feats, params, need_grad: bool):
+        buf = float(params["buffer"])
+        if abs(buf - 0.225) > 1e-12:
+            raise ValueError("fast pair potential is built for buffer 0.225")
+        device = coords.device
+        obj = self._fast_object(feats, device)
+        batch_shape = coords.shape[:-2]
+        n_atom = int(coords.shape[-2])
+        b = math.prod(batch_shape) if len(batch_shape) > 0 else 1
+        X = coords.reshape(b, n_atom, 3).to(torch.float32).contiguous()
+        E, G = obj.energy_and_grad(X)
+        E = E.to(coords.dtype)
+        if len(batch_shape) == 0:
+            E = E[0]
+        else:
+            E = E.reshape(*batch_shape)
+        if not need_grad:
+            return E
+        return E, G.to(coords.dtype).reshape(*coords.shape)
+
     def _eval(self, coords, feats, params, need_grad: bool):
+        mode = os.environ.get("OPENDDE_VINA_FAST", "auto")
+        if mode not in ("auto", "off", "on", "check"):
+            raise ValueError("OPENDDE_VINA_FAST must be auto, off, on or check")
+        if mode != "off" and coords.is_cuda and (mode != "auto" or triton_available()):
+            try:
+                fast = self._eval_fast(coords, feats, params, need_grad)
+            except Exception as exc:  # the dense path below is always available
+                if not getattr(self, "_fast_warned", False):
+                    logger.warning(
+                        "VINA_FAST unavailable (%s: %s); dense path",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    self._fast_warned = True
+                fast = None
+            if fast is not None and mode in ("auto", "on"):
+                return fast
+            if fast is not None and mode == "check":
+                ref = self._eval_dense(coords, feats, params, need_grad)
+                e_f, e_r = (fast[0], ref[0]) if need_grad else (fast, ref)
+                rel_e = float(
+                    (
+                        (e_f.float() - e_r.float()).abs()
+                        / e_r.float().abs().clamp_min(1e-12)
+                    ).max()
+                )
+                msg = "VINA_FAST parity energy_rel=%.2e" % rel_e
+                if need_grad:
+                    dg = float((fast[1].float() - ref[1].float()).abs().max())
+                    sc = float(ref[1].float().abs().max())
+                    msg += " grad_maxabs=%.2e grad_scale=%.2e" % (dg, sc)
+                logger.info(msg)
+                return ref
+        return self._eval_dense(coords, feats, params, need_grad)
+
+    def _eval_dense(self, coords, feats, params, need_grad: bool):
         """Compute Vina-style steric energy (and optionally gradients)."""
         idx, eq = self._get_collision_candidates(feats)
         if idx.numel() == 0:
-            return (
-                _zeros_energy_and_grad(coords) if need_grad else _zeros_energy(coords)
-            )
+            return _no_energy(coords, need_grad)
         # Only compute energy/grad on active pairs:
         # - First compute distances for all candidate pairs to build an active mask
         #   (avoids allocating a huge dv/dx tensor).
@@ -1324,9 +1408,7 @@ class VinaStericPotential(Potential):
 
         b_idx, m_idx = active.nonzero(as_tuple=True)  # [M_active]
         if b_idx.numel() == 0:
-            return (
-                _zeros_energy_and_grad(coords) if need_grad else _zeros_energy(coords)
-            )
+            return _no_energy(coords, need_grad)
 
         # Gather active pair atom indices.
         i_atom = idx[0].index_select(0, m_idx)  # [M_active]

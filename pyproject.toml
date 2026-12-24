@@ -7,9 +7,9 @@ name = "opendde"
 dynamic = ["version"]
 description = "Open-Source Drug Design Engine"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12,<3.15"
 license = "Apache-2.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE-OpenDDE-v2.md"]
 authors = [
   { name = "Aureka Biotechnologies", email = "ai@aureka.com" },
 ]
@@ -26,55 +26,60 @@ classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
   "Topic :: Scientific/Engineering :: Bio-Informatics",
   "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS :: MacOS X",
 ]
 
 dependencies = [
-  "torch==2.7.1",
-  "torchvision==0.22.1",
-  "torchaudio==2.7.1",
+  "torch>=2.12.0,<2.16",
   "click>=8.1.0",
   "scipy>=1.9.0",
   "ml_collections==1.1.0",
-  "tqdm==4.67.1",
-  "pandas==2.3.1",
-  "PyYAML==6.0.2",
-  "matplotlib==3.10.5",
-  "ipywidgets==8.1.7",
-  "py3Dmol==2.5.2",
-  "rdkit==2025.9.3",
-  "biopython==1.85",
-  "biotite==1.4.0",
-  "modelcif==1.4",
-  "gemmi==0.6.7",
-  "pdbeccdutils==1.0.0",
-  "scikit-learn==1.7.1",
-  "scikit-learn-extra==0.3.0",
+  "tqdm==4.70.1",
+  "packaging>=24.0",
+  "pandas==3.1.0",
+  "PyYAML==6.0.3",
+  "rdkit>=2025.9.6",
+  "biopython==1.88",
+  "biotite==1.6.0",
+  "scikit-learn==1.9.1",
   "pydantic>=2.0.0",
-  "optree==0.17.0",
-  "protobuf==6.31.1",
-  "numpy==2.4.1",
+  "optree==0.20.0",
+  "numpy==2.5.4",
   "networkx>=3.4.2",
   "requests>=2.31.0",
-  "cuequivariance-ops-torch-cu12==0.8.0; platform_system == 'Linux'",
-  "cuequivariance-torch==0.8.0; platform_system == 'Linux'",
-  "triton==3.3.1; platform_system == 'Linux'",
+  "zstandard==0.25.0",
 ]
 
+[project.optional-dependencies]
+cpu = []
+gpu = [
+  "opendde-kernel>=1.0.0,<2; platform_system == 'Linux' and platform_machine == 'x86_64'",
+]
+
+[project.urls]
+Homepage = "https://github.com/aurekaresearch/OpenDDE"
+Repository = "https://github.com/aurekaresearch/OpenDDE"
+Documentation = "https://github.com/aurekaresearch/OpenDDE/tree/main/docs"
+Issues = "https://github.com/aurekaresearch/OpenDDE/issues"
+Changelog = "https://github.com/aurekaresearch/OpenDDE/blob/main/CHANGELOG.md"
+
 [project.scripts]
-opendde = "runner.batch_inference:opendde_cli"
+opendde = "runner.cli:opendde_cli"
 
 [dependency-groups]
 dev = [
-  "icecream==2.1.7",
-  "ipdb==0.13.13",
   "pre-commit>=3.7",
   "pytest>=8",
   "ruff>=0.8.6",
+]
+release = [
+  "twine>=5.1",
 ]
 
 [tool.setuptools]
@@ -86,6 +91,7 @@ exclude = ["assets*", "benchmark*", "docs*", "examples*", "scripts*", "tests*"]
 
 [tool.setuptools.package-data]
 opendde = ["model/layer_norm/kernel/*"]
+"opendde.config" = ["model_manifest.json"]
 
 [tool.setuptools.dynamic]
 version = { attr = "opendde.version.__version__" }
@@ -100,7 +106,7 @@ markers = [
 
 [tool.ruff]
 line-length = 88
-target-version = "py311"
+target-version = "py312"
 exclude = [
   ".git",
   ".ruff_cache",
@@ -109,6 +115,5 @@ exclude = [
 ]
 
 [tool.ruff.lint]
-# Keep CI focused on high-confidence syntax and undefined-name checks while the
-# existing tree is gradually normalized.
-select = ["E9", "F63", "F7", "F82"]
+# Syntax errors, pyflakes (unused or undefined names) and import order.
+select = ["E9", "F", "I"]

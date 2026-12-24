@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 # Copyright 2024 ByteDance and/or its affiliates.
 #
 # Copyright 2021- HPC-AI Technology Inc.
@@ -13,4 +15,3 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from .layer_norm import FusedLayerNorm

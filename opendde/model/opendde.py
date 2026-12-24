@@ -1,29 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 import copy
+import hashlib
+import json
 import os
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager
 from typing import Any, Optional
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 
 from opendde.config.schema import OpenDDEConfig
 from opendde.data.tokenizer import STRUCTURAL_TOKEN_ROLES
-from opendde.distributed.foldcp.config import FoldCPConfig
-from opendde.distributed.foldcp.mesh import FoldCPProcessMesh
-from opendde.distributed.foldcp.metrics import (
-    FoldCPBenchmarkRecorder,
-    measure_foldcp_stage,
-)
-from opendde.distributed.foldcp.pair_sharding import shard_pair_tensor
-from opendde.distributed.foldcp.real_pairformer import (
-    distributed_pairformer_stack_single_bridge_update,
-)
-from opendde.distributed.foldcp.trunk_init import (
-    apply_trunk_z_cycle_local,
-    build_trunk_z_init_local,
-)
 from opendde.model import sample_confidence
 from opendde.model.generator import (
     InferenceNoiseScheduler,
@@ -32,6 +21,7 @@ from opendde.model.generator import (
 from opendde.model.modules.confidence import ConfidenceHead
 from opendde.model.modules.diffusion import DiffusionModule
 from opendde.model.modules.embedders import (
+    ConstraintEmbedder,
     InputFeatureEmbedder,
     RelativePositionEncoding,
 )
@@ -42,18 +32,32 @@ from opendde.model.modules.pairformer import (
     TemplateEmbedder,
 )
 from opendde.model.modules.primitives import LinearNoBias
+from opendde.model.modules.structural_tokens import StructuralTokenExpander
 from opendde.model.shape_complementarity import (
     build_shape_comp_pred_outputs,
     compute_shape_complementarity_fields,
     get_shape_comp_atom_mask,
 )
-from opendde.model.modules.structural_tokens import StructuralTokenExpander
 from opendde.model.triangular.layers import LayerNorm
-from opendde.model.utils import simple_merge_dict_list
 from opendde.utils.logger import get_logger
 from opendde.utils.torch_utils import autocasting_disable_decorator
 
 logger = get_logger(__name__)
+
+
+@contextmanager
+def _tf32_runtime_scope(enabled: bool):
+    """Apply one model's TF32 policy without leaking it to the host process."""
+
+    previous_matmul = torch.backends.cuda.matmul.allow_tf32
+    previous_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = bool(enabled)
+    torch.backends.cudnn.allow_tf32 = bool(enabled)
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = previous_matmul
+        torch.backends.cudnn.allow_tf32 = previous_cudnn
 
 
 def update_input_feature_dict(input_feature_dict: dict[str, Any]) -> dict[str, Any]:
@@ -83,14 +87,34 @@ def update_input_feature_dict(input_feature_dict: dict[str, Any]) -> dict[str, A
         )  # [..., n_blocks, n_queries, n_keys, 3]
         v_lm = (
             q_trunked_list[1][..., None].int() == k_trunked_list[1][..., None, :].int()
-        ).unsqueeze(
-            dim=-1
-        )  # [..., n_blocks, n_queries, n_keys, 1]
+        ).unsqueeze(dim=-1)  # [..., n_blocks, n_queries, n_keys, 1]
         input_feature_dict["d_lm"] = d_lm
         input_feature_dict["v_lm"] = v_lm
         input_feature_dict["pad_info"] = pad_info
         return input_feature_dict
 
+
+_TFG_ONLY_FEATURES = frozenset(
+    {
+        "pairwise_distance_index",
+        "pairwise_distance_is_bond",
+        "pairwise_distance_is_angle",
+        "pairwise_distance_upper_bound",
+        "pairwise_distance_lower_bound",
+        "interchain_bond_index",
+        "symmetric_chain_index",
+        "stereo_bond_index",
+        "stereo_bond_orientation",
+        "chiral_index",
+        "chiral_orientation",
+        "planar_improper_index",
+        "planar_improper_is_carbonyl",
+        "linear_triple_bond_index",
+        "experimental_torsion_index",
+        "experimental_torsion_force_constant",
+        "experimental_torsion_sign",
+    }
+)  # read only by the guidance terms (checked: no use in opendde/model), so they must not make the trunk cache key differ between guided and unguided inputs
 
 
 class OpenDDE(nn.Module):
@@ -98,18 +122,19 @@ class OpenDDE(nn.Module):
     Implements the OpenDDE prediction loop.
     """
 
+    # Optional checkpoint modules skipped on load unless built by the model.
+    TRAINING_ONLY_MODULES = ("constraint_embedder",)
+
     def __init__(self, configs: OpenDDEConfig) -> None:
         super(OpenDDE, self).__init__()
         self.configs = configs
         torch.backends.cuda.matmul.allow_tf32 = self.configs.enable_tf32
-        torch.backends.cudnn.allow_tf32 = self.configs.enable_tf32
         # Some constants
         self.enable_diffusion_shared_vars_cache = (
             self.configs.enable_diffusion_shared_vars_cache
         )
         self.enable_efficient_fusion = self.configs.enable_efficient_fusion
         self.N_cycle = self.configs.model.N_cycle
-        self.N_model_seed = self.configs.model.N_model_seed
 
         self.inference_noise_scheduler = InferenceNoiseScheduler(
             **configs.inference_noise_scheduler
@@ -125,8 +150,12 @@ class OpenDDE(nn.Module):
             **configs.model.msa_module,
             msa_configs=configs.data["msa"],
         )
+        if configs.get("constraint_embedder", False):
+            self.constraint_embedder = ConstraintEmbedder(c_z=configs.c_z)
         self.pairformer_stack = PairformerStack(**configs.model.pairformer)
-        diffusion_module_configs = copy.deepcopy(configs.model.diffusion_module.to_dict())
+        diffusion_module_configs = copy.deepcopy(
+            configs.model.diffusion_module.to_dict()
+        )
 
         self.diffusion_module = DiffusionModule(**diffusion_module_configs)
         self.distogram_head = DistogramHead(**configs.model.distogram_head)
@@ -171,8 +200,7 @@ class OpenDDE(nn.Module):
             structural_token_expansion_configs.structural_refiner
         )
         self.enable_structural_token_refiner = (
-            self.enable_structural_token_expansion
-            and structural_refiner_configs.enable
+            self.enable_structural_token_expansion and structural_refiner_configs.enable
         )
         if self.enable_structural_token_expansion:
             required_n_roles = max(STRUCTURAL_TOKEN_ROLES.values()) + 1
@@ -211,6 +239,7 @@ class OpenDDE(nn.Module):
                     num_intermediate_factor=(
                         structural_refiner_configs.num_intermediate_factor
                     ),
+                    dropout=structural_refiner_configs.get("dropout", 0.0),
                     blocks_per_ckpt=structural_refiner_configs.blocks_per_ckpt,
                     hidden_scale_up=structural_refiner_configs.hidden_scale_up,
                 )
@@ -219,67 +248,23 @@ class OpenDDE(nn.Module):
         nn.init.zeros_(self.linear_no_bias_z_cycle.weight)
         nn.init.zeros_(self.linear_no_bias_s.weight)
 
-    @staticmethod
-    def _maybe_foldcp_mesh() -> Optional[FoldCPProcessMesh]:
-        if os.environ.get("OPENDDE_FOLDCP_MODE", "single") != "distributed":
-            return None
-        if not dist.is_available() or not dist.is_initialized():
-            return None
-        if torch.is_grad_enabled():
-            return None
-        foldcp = FoldCPConfig.from_runtime_args(
-            mode="distributed",
-            size_dp=int(os.environ.get("OPENDDE_FOLDCP_SIZE_DP", "1")),
-            size_cp=int(os.environ.get("OPENDDE_FOLDCP_SIZE_CP", "4")),
-            devices=os.environ.get("OPENDDE_FOLDCP_DEVICES", ""),
-            metrics_jsonl=os.environ.get("OPENDDE_FOLDCP_METRICS_JSONL", ""),
+    def run_structural_token_refiner(
+        self,
+        s: torch.Tensor,
+        z: torch.Tensor,
+        extra_attn_bias: Optional[torch.Tensor],
+        chunk_size: Optional[int],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the structural-token Pairformer refiner."""
+        return self.structural_token_refiner(
+            s=s,
+            z=z,
+            pair_mask=None,
+            triangle_multiplicative=self.configs.triangle_multiplicative,
+            triangle_attention=self.configs.triangle_attention,
+            chunk_size=chunk_size,
+            extra_attn_bias=extra_attn_bias,
         )
-        return FoldCPProcessMesh.create(foldcp)
-
-    @staticmethod
-    def _maybe_foldcp_config() -> Optional[FoldCPConfig]:
-        if os.environ.get("OPENDDE_FOLDCP_MODE", "single") != "distributed":
-            return None
-        if not dist.is_available() or not dist.is_initialized():
-            return None
-        foldcp = FoldCPConfig.from_runtime_args(
-            mode="distributed",
-            size_dp=int(os.environ.get("OPENDDE_FOLDCP_SIZE_DP", "1")),
-            size_cp=int(os.environ.get("OPENDDE_FOLDCP_SIZE_CP", "4")),
-            devices=os.environ.get("OPENDDE_FOLDCP_DEVICES", ""),
-            metrics_jsonl=os.environ.get("OPENDDE_FOLDCP_METRICS_JSONL", ""),
-        )
-        if not foldcp.metrics_jsonl:
-            return None
-        return foldcp
-
-    def _foldcp_stage_context(self, stage_name: str, n_token: int):
-        foldcp = self._maybe_foldcp_config()
-        if foldcp is None:
-            return nullcontext()
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        recorder = FoldCPBenchmarkRecorder(
-            foldcp.metrics_jsonl,
-            rank=rank,
-            write_rank_sidecar=stage_name == "opendde_pre_sample" + "_p2p_warmup",
-        )
-        return measure_foldcp_stage(
-            task_id="i69",
-            stage_name=stage_name,
-            foldcp_config=foldcp,
-            recorder=recorder,
-            sample_name="opendde_model",
-            n_token=n_token,
-            reset_peak=False,
-            record_start=True,
-        )
-
-    @staticmethod
-    def _foldcp_cleanup_before_p2p_warmup() -> None:
-        if not torch.cuda.is_available():
-            return
-        torch.cuda.empty_cache()
-        torch.cuda.ipc_collect()
 
     def expand_to_structural_tokens(
         self,
@@ -287,7 +272,6 @@ class OpenDDE(nn.Module):
         s_inputs: torch.Tensor,
         s: torch.Tensor,
         z: torch.Tensor,
-        inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
     ) -> tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]:
         if not self.enable_structural_token_expansion:
@@ -310,11 +294,9 @@ class OpenDDE(nn.Module):
         if missing_features:
             raise KeyError(
                 "Structural token expansion is enabled, but input_feature_dict is "
-                "missing required structural feature(s): "
-                + ", ".join(missing_features)
+                "missing required structural feature(s): " + ", ".join(missing_features)
             )
 
-        parent = input_feature_dict["parent_residue_idx"].long()
         structural_feature_dict = dict(input_feature_dict)
         for residue_feature in [
             "token_index",
@@ -332,18 +314,7 @@ class OpenDDE(nn.Module):
             structural_feature_dict[f"residue_level_{residue_feature}"] = (
                 input_feature_dict[residue_feature]
             )
-        foldcp_result = self._maybe_expand_to_structural_tokens_foldcp_local(
-            input_feature_dict=input_feature_dict,
-            structural_feature_dict=structural_feature_dict,
-            s_inputs=s_inputs,
-            s=s,
-            z=z,
-            inplace_safe=inplace_safe,
-            chunk_size=chunk_size,
-        )
-        if foldcp_result is not None:
-            return foldcp_result
-
+        parent = input_feature_dict["parent_residue_idx"].long()
         s_inputs, s, z, structural_pair_features = self.structural_token_expander(
             input_feature_dict=input_feature_dict,
             s_inputs_res=s_inputs,
@@ -371,114 +342,22 @@ class OpenDDE(nn.Module):
         structural_feature_dict["frame_atom_index"] = input_feature_dict[
             "structural_frame_atom_index"
         ]
-        structural_feature_dict["pae_rep_atom_mask"] = input_feature_dict[
-            "structural_pae_rep_atom_mask"
-        ].long()
-        structural_feature_dict["distogram_rep_atom_mask"] = input_feature_dict[
-            "structural_distogram_rep_atom_mask"
-        ].long()
         for feature_name, feature_value in structural_pair_features.items():
             structural_feature_dict[feature_name] = feature_value
-        lazy_structural_relp = os.environ.get("OPENDDE_FOLDCP_MODE") == "distributed"
         structural_feature_dict = self.relative_position_encoding.generate_relp(
-            structural_feature_dict,
-            lazy=lazy_structural_relp,
+            structural_feature_dict
         )
         if self.enable_structural_token_refiner:
-            s, z = self.structural_token_refiner(
+            s, z = self.run_structural_token_refiner(
                 s=s,
                 z=z,
-                pair_mask=None,
-                triangle_multiplicative=self.configs.triangle_multiplicative,
-                triangle_attention=self.configs.triangle_attention,
-                inplace_safe=inplace_safe,
-                chunk_size=chunk_size,
                 extra_attn_bias=structural_feature_dict.get(
                     "structural_pair_attn_bias", None
                 ),
+                chunk_size=chunk_size,
             )
         self.drop_residue_only_features_for_structural_branch(structural_feature_dict)
         return structural_feature_dict, s_inputs, s, z
-
-    def _maybe_expand_to_structural_tokens_foldcp_local(
-        self,
-        input_feature_dict: dict[str, Any],
-        structural_feature_dict: dict[str, Any],
-        s_inputs: torch.Tensor,
-        s: torch.Tensor,
-        z: torch.Tensor,
-        inplace_safe: bool = False,
-        chunk_size: Optional[int] = None,
-    ) -> Optional[tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]]:
-        mesh = self._maybe_foldcp_mesh()
-        if mesh is None:
-            return None
-
-        parent = input_feature_dict["parent_residue_idx"].long()
-
-        (
-            s_inputs,
-            s,
-            z_local,
-            structural_pair_features_local,
-            structural_pair_specs,
-            z_spec,
-        ) = self.structural_token_expander.forward_foldcp_local_pair(
-            input_feature_dict=input_feature_dict,
-            s_inputs_res=s_inputs,
-            s_res=s,
-            z_res=z,
-            mesh=mesh,
-            z_res_spec=input_feature_dict.get("_foldcp_pair_z_spec"),
-        )
-
-        structural_feature_dict["token_index"] = input_feature_dict[
-            "structural_token_index"
-        ].long()
-        structural_feature_dict["atom_to_token_idx"] = input_feature_dict[
-            "atom_to_structural_token_idx"
-        ].long()
-        structural_feature_dict["atom_to_tokatom_idx"] = input_feature_dict[
-            "atom_to_structural_tokatom_idx"
-        ].long()
-        for token_feature in ["asym_id", "residue_index", "entity_id", "sym_id"]:
-            structural_feature_dict[token_feature] = input_feature_dict[
-                token_feature
-            ].index_select(dim=-1, index=parent)
-
-        structural_feature_dict["has_frame"] = input_feature_dict[
-            "structural_has_frame"
-        ]
-        structural_feature_dict["frame_atom_index"] = input_feature_dict[
-            "structural_frame_atom_index"
-        ]
-        for feature_name, feature_value in structural_pair_features_local.items():
-            structural_feature_dict[feature_name] = feature_value.contiguous()
-        structural_feature_dict["_foldcp_pair_feature_specs"] = structural_pair_specs
-        structural_feature_dict["_foldcp_pair_features_are_local"] = True
-
-        structural_feature_dict = self.relative_position_encoding.generate_relp(
-            structural_feature_dict,
-            lazy=True,
-        )
-        if self.enable_structural_token_refiner:
-            s, z_local, z_spec = distributed_pairformer_stack_single_bridge_update(
-                self.structural_token_refiner,
-                s,
-                z_local,
-                mesh,
-                pair_mask=None,
-                extra_attn_bias=structural_pair_features_local.get(
-                    "structural_pair_attn_bias",
-                    None,
-                ),
-                extra_attn_bias_is_local=True,
-                return_local_pair=True,
-                z_spec=z_spec,
-            )
-        structural_feature_dict["_foldcp_pair_z_spec"] = z_spec
-        self.drop_residue_only_features_for_structural_branch(structural_feature_dict)
-        return structural_feature_dict, s_inputs, s, z_local.contiguous()
 
     def select_pair_output_branch(
         self,
@@ -491,13 +370,16 @@ class OpenDDE(nn.Module):
         structural_s: torch.Tensor,
         structural_z: torch.Tensor,
     ) -> tuple[dict[str, Any], torch.Tensor, torch.Tensor, torch.Tensor]:
-        if self.enable_structural_token_expansion and self.pair_output_space == "residue":
+        if (
+            self.enable_structural_token_expansion
+            and self.pair_output_space == "residue"
+        ):
             return residue_feature_dict, residue_s_inputs, residue_s, residue_z
         return structural_feature_dict, structural_s_inputs, structural_s, structural_z
 
     @staticmethod
     def drop_residue_only_features_for_structural_branch(
-        input_feature_dict: dict[str, Any]
+        input_feature_dict: dict[str, Any],
     ) -> None:
         """
         Keep MSA/template strictly residue-level.
@@ -520,37 +402,15 @@ class OpenDDE(nn.Module):
                 input_feature_dict.pop(key, None)
 
     @staticmethod
-    def pool_pair_matrix_to_residue(
-        values: torch.Tensor, parent: torch.Tensor, n_residue: int
-    ) -> torch.Tensor:
-        n_struct = parent.numel()
-        pair_index = (
-            parent[:, None] * n_residue + parent[None, :]
-        ).reshape(-1).to(device=values.device)
-        flat_values = values.reshape(*values.shape[:-2], n_struct * n_struct)
-        prefix_shape = flat_values.shape[:-1]
-        out = values.new_zeros(*prefix_shape, n_residue * n_residue)
-        index = pair_index.reshape((1,) * len(prefix_shape) + (-1,)).expand(
-            *prefix_shape, n_struct * n_struct
-        )
-        out.scatter_add_(dim=-1, index=index, src=flat_values)
-        counts = values.new_zeros(n_residue * n_residue)
-        counts.scatter_add_(
-            dim=0,
-            index=pair_index,
-            src=values.new_ones(n_struct * n_struct),
-        )
-        out = out / counts.clamp_min(1).reshape((1,) * len(prefix_shape) + (-1,))
-        return out.reshape(*prefix_shape, n_residue, n_residue)
-
-    @staticmethod
     def pool_pair_matrix_to_residue_max(
         values: torch.Tensor, parent: torch.Tensor, n_residue: int
     ) -> torch.Tensor:
         n_struct = parent.numel()
         pair_index = (
-            parent[:, None] * n_residue + parent[None, :]
-        ).reshape(-1).to(device=values.device)
+            (parent[:, None] * n_residue + parent[None, :])
+            .reshape(-1)
+            .to(device=values.device)
+        )
         flat_values = values.reshape(*values.shape[:-2], n_struct * n_struct)
         prefix_shape = flat_values.shape[:-1]
         out = values.new_full(
@@ -568,33 +428,6 @@ class OpenDDE(nn.Module):
             include_self=True,
         )
         return out.reshape(*prefix_shape, n_residue, n_residue)
-
-    @staticmethod
-    def pool_pair_distribution_to_residue(
-        probs: torch.Tensor, parent: torch.Tensor, n_residue: int
-    ) -> torch.Tensor:
-        n_struct = parent.numel()
-        n_bins = probs.shape[-1]
-        pair_index = (
-            parent[:, None] * n_residue + parent[None, :]
-        ).reshape(-1).to(device=probs.device)
-        flat_probs = probs.reshape(*probs.shape[:-3], n_struct * n_struct, n_bins)
-        prefix_shape = flat_probs.shape[:-2]
-        out = probs.new_zeros(*prefix_shape, n_residue * n_residue, n_bins)
-        index = pair_index.reshape((1,) * len(prefix_shape) + (-1, 1)).expand(
-            *prefix_shape, n_struct * n_struct, n_bins
-        )
-        out.scatter_add_(dim=-2, index=index, src=flat_probs)
-        counts = probs.new_zeros(n_residue * n_residue)
-        counts.scatter_add_(
-            dim=0,
-            index=pair_index,
-            src=probs.new_ones(n_struct * n_struct),
-        )
-        out = out / counts.clamp_min(1).reshape(
-            (1,) * len(prefix_shape) + (-1, 1)
-        )
-        return out.reshape(*prefix_shape, n_residue, n_residue, n_bins)
 
     @staticmethod
     def get_parent_representative_token_idx(
@@ -626,9 +459,7 @@ class OpenDDE(nn.Module):
                 "Could not find a structural representative token for every parent "
                 f"residue: {representative_idx}"
             )
-        return torch.tensor(
-            representative_idx, dtype=torch.long, device=parent.device
-        )
+        return torch.tensor(representative_idx, dtype=torch.long, device=parent.device)
 
     def get_residue_level_confidence_inputs(
         self,
@@ -665,9 +496,7 @@ class OpenDDE(nn.Module):
                 "pae_logits": pae_logits.to(device=target_device),
                 "pde_logits": pde_logits.to(device=target_device),
                 "contact_probs": contact_probs.to(device=target_device),
-                "token_asym_id": input_feature_dict["asym_id"].to(
-                    device=target_device
-                ),
+                "token_asym_id": input_feature_dict["asym_id"].to(device=target_device),
                 "token_has_frame": input_feature_dict["has_frame"].to(
                     device=target_device
                 ),
@@ -712,24 +541,25 @@ class OpenDDE(nn.Module):
             ),
             "atom_to_token_idx": input_feature_dict[
                 "residue_level_atom_to_token_idx"
-            ].to(
-                device=target_device
-            ),
+            ].to(device=target_device),
         }
 
+    def _shape_comp_config_root(self) -> Any:
+        return self.configs.confidence
+
     def _shape_comp_effective_weight(self, weight_name: str) -> float:
-        shape_comp_configs = self.configs.confidence.shape_comp
-        return float(self.configs.confidence.weight.alpha_shape_comp) * float(
-            getattr(shape_comp_configs, weight_name)
-        )
+        config_root = self._shape_comp_config_root()
+        shape_comp_configs = config_root.shape_comp
+        alpha_shape_comp = config_root.weight.alpha_shape_comp
+        return float(alpha_shape_comp) * float(getattr(shape_comp_configs, weight_name))
 
     def _should_store_shape_comp_pair_map(self) -> bool:
-        shape_comp_configs = self.configs.confidence.shape_comp
+        shape_comp_configs = self._shape_comp_config_root().shape_comp
         # Pair maps are O(N_sample * N_token^2), so keep them only for debug output.
         return bool(shape_comp_configs.debug_pair_map)
 
     def _should_compute_shape_comp(self) -> bool:
-        shape_comp_configs = self.configs.confidence.shape_comp
+        shape_comp_configs = self._shape_comp_config_root().shape_comp
         return bool(
             self._shape_comp_effective_weight("pair_weight") > 0
             or self._shape_comp_effective_weight("token_weight") > 0
@@ -753,6 +583,7 @@ class OpenDDE(nn.Module):
             dtype=torch.long,
             device=coordinate.device,
         )
+        shape_comp_configs = self._shape_comp_config_root().shape_comp
         shape_comp = autocasting_disable_decorator(True)(
             compute_shape_complementarity_fields
         )(
@@ -763,7 +594,7 @@ class OpenDDE(nn.Module):
                 label_dict=label_dict,
             ),
             return_pair_map=keep_pair_map,
-            **self.configs.confidence.shape_comp,
+            **shape_comp_configs,
         )
         pred_dict.update(
             build_shape_comp_pred_outputs(
@@ -776,8 +607,8 @@ class OpenDDE(nn.Module):
         self,
         input_feature_dict: dict[str, Any],
         N_cycle: int,
-        inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
+        enable_grad_last_cycle: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         """
         The forward pass from the input to pairformer output
@@ -785,92 +616,66 @@ class OpenDDE(nn.Module):
         Args:
             input_feature_dict (dict[str, Any]): input features
             N_cycle (int): number of cycles
-            inplace_safe (bool): Whether it is safe to use inplace operations. Defaults to False.
             chunk_size (Optional[int]): Chunk size for memory-efficient operations. Defaults to None.
+            enable_grad_last_cycle (bool): Whether gradients are enabled on the final
+                recycling cycle. Defaults to False.
 
         Returns:
             Tuple[torch.Tensor, ...]: s_inputs, s, z
         """
         # Line 1-5
         s_inputs = self.input_embedder(
-            input_feature_dict, inplace_safe=False, chunk_size=chunk_size
+            input_feature_dict, chunk_size=chunk_size
         )  # [..., N_token, 449]
-        s_init = self.linear_no_bias_sinit(s_inputs)  # [..., N_token, c_s]
-        foldcp_result = self._maybe_get_pairformer_output_foldcp_local(
-            input_feature_dict=input_feature_dict,
-            N_cycle=N_cycle,
-            s_inputs=s_inputs,
-            s_init=s_init,
-            inplace_safe=inplace_safe,
-            chunk_size=chunk_size,
-        )
-        if foldcp_result is not None:
-            return foldcp_result
+        constraint_feature = input_feature_dict.get("constraint_feature")
+        z_constraint = None
+        if hasattr(self, "constraint_embedder"):
+            z_constraint = self.constraint_embedder(
+                constraint_feature_dict=constraint_feature
+            )
+        elif constraint_feature is not None:
+            raise ValueError(
+                "distance_constraint needs a model with the constraint embedder "
+                "(opendde_v2)."
+            )
 
+        s_init = self.linear_no_bias_sinit(s_inputs)  # [..., N_token, c_s]
         z_init = (
             self.linear_no_bias_zinit1(s_init)[..., None, :]
             + self.linear_no_bias_zinit2(s_init)[..., None, :, :]
         )  # [..., N_token, N_token, c_z]
-        if inplace_safe:
-            z_init += self.relative_position_encoding(input_feature_dict["relp"])
-            z_init += self.linear_no_bias_token_bond(
-                input_feature_dict["token_bonds"].unsqueeze(dim=-1)
-            )
-        else:
-            z_init = z_init + self.relative_position_encoding(
-                input_feature_dict["relp"]
-            )
-            z_init = z_init + self.linear_no_bias_token_bond(
-                input_feature_dict["token_bonds"].unsqueeze(dim=-1)
-            )
+        z_init = z_init + self.relative_position_encoding(input_feature_dict["relp"])
+        z_init = z_init + self.linear_no_bias_token_bond(
+            input_feature_dict["token_bonds"].unsqueeze(dim=-1)
+        )
+        if z_constraint is not None:
+            z_init = z_init + z_constraint
         # Line 6
         z = torch.zeros_like(z_init)
         s = torch.zeros_like(s_init)
 
         # Line 7-13 recycling
+        grad_last_cycle = bool(enable_grad_last_cycle) and torch.is_grad_enabled()
         for cycle_no in range(N_cycle):
-            with torch.set_grad_enabled(False):
+            with torch.set_grad_enabled(grad_last_cycle and cycle_no == (N_cycle - 1)):
                 z = z_init + self.linear_no_bias_z_cycle(self.layernorm_z_cycle(z))
-                if inplace_safe:
-                    if self.template_embedder.n_blocks > 0:
-                        z += self.template_embedder(
-                            input_feature_dict,
-                            z,
-                            triangle_multiplicative=self.configs.triangle_multiplicative,
-                            triangle_attention=self.configs.triangle_attention,
-                            inplace_safe=inplace_safe,
-                            chunk_size=chunk_size,
-                        )
-                    z = self.msa_module(
+                if self.template_embedder.n_blocks > 0:
+                    z = z + self.template_embedder(
                         input_feature_dict,
                         z,
-                        s_inputs,
-                        pair_mask=None,
                         triangle_multiplicative=self.configs.triangle_multiplicative,
                         triangle_attention=self.configs.triangle_attention,
-                        inplace_safe=inplace_safe,
                         chunk_size=chunk_size,
                     )
-                else:
-                    if self.template_embedder.n_blocks > 0:
-                        z = z + self.template_embedder(
-                            input_feature_dict,
-                            z,
-                            triangle_multiplicative=self.configs.triangle_multiplicative,
-                            triangle_attention=self.configs.triangle_attention,
-                            inplace_safe=inplace_safe,
-                            chunk_size=chunk_size,
-                        )
-                    z = self.msa_module(
-                        input_feature_dict,
-                        z,
-                        s_inputs,
-                        pair_mask=None,
-                        triangle_multiplicative=self.configs.triangle_multiplicative,
-                        triangle_attention=self.configs.triangle_attention,
-                        inplace_safe=inplace_safe,
-                        chunk_size=chunk_size,
-                    )
+                z = self.msa_module(
+                    input_feature_dict,
+                    z,
+                    s_inputs,
+                    pair_mask=None,
+                    triangle_multiplicative=self.configs.triangle_multiplicative,
+                    triangle_attention=self.configs.triangle_attention,
+                    chunk_size=chunk_size,
+                )
                 s = s_init + self.linear_no_bias_s(self.layernorm_s(s))
                 s, z = self.pairformer_stack(
                     s,
@@ -878,89 +683,10 @@ class OpenDDE(nn.Module):
                     pair_mask=None,
                     triangle_multiplicative=self.configs.triangle_multiplicative,
                     triangle_attention=self.configs.triangle_attention,
-                    inplace_safe=inplace_safe,
                     chunk_size=chunk_size,
                 )
 
         return s_inputs, s, z
-
-    def _maybe_get_pairformer_output_foldcp_local(
-        self,
-        input_feature_dict: dict[str, Any],
-        N_cycle: int,
-        s_inputs: torch.Tensor,
-        s_init: torch.Tensor,
-        inplace_safe: bool = False,
-        chunk_size: Optional[int] = None,
-    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        mesh = self._maybe_foldcp_mesh()
-        if mesh is None:
-            return None
-
-        z_init_local, z_spec = build_trunk_z_init_local(
-            s_init=s_init,
-            linear_zinit1=self.linear_no_bias_zinit1,
-            linear_zinit2=self.linear_no_bias_zinit2,
-            relative_position_encoding=self.relative_position_encoding,
-            linear_token_bond=self.linear_no_bias_token_bond,
-            relp_feature=input_feature_dict["relp"],
-            token_bonds=input_feature_dict["token_bonds"],
-            mesh=mesh,
-        )
-        z_local = torch.zeros_like(z_init_local)
-        s = torch.zeros_like(s_init)
-
-        for _ in range(N_cycle):
-            with torch.set_grad_enabled(False):
-                z_local = apply_trunk_z_cycle_local(
-                    z_init_local=z_init_local,
-                    z_local=z_local,
-                    layernorm_z_cycle=self.layernorm_z_cycle,
-                    linear_z_cycle=self.linear_no_bias_z_cycle,
-                    z_spec=z_spec,
-                )
-                if self.template_embedder.n_blocks > 0:
-                    template_update_local, z_spec = (
-                        self.template_embedder.forward_foldcp_local_pair(
-                            input_feature_dict=input_feature_dict,
-                            z_local=z_local,
-                            z_spec=z_spec,
-                            mesh=mesh,
-                            pair_mask=None,
-                            triangle_multiplicative=self.configs.triangle_multiplicative,
-                            triangle_attention=self.configs.triangle_attention,
-                            inplace_safe=inplace_safe,
-                            chunk_size=chunk_size,
-                        )
-                    )
-                    if template_update_local is not None:
-                        z_local = z_local + template_update_local
-                z_local, z_spec = self.msa_module.forward_foldcp_local_pair(
-                    input_feature_dict=input_feature_dict,
-                    z_local=z_local,
-                    z_spec=z_spec,
-                    s_inputs=s_inputs,
-                    pair_mask=None,
-                    mesh=mesh,
-                    triangle_multiplicative=self.configs.triangle_multiplicative,
-                    triangle_attention=self.configs.triangle_attention,
-                    inplace_safe=inplace_safe,
-                    chunk_size=chunk_size,
-                )
-                s = s_init + self.linear_no_bias_s(self.layernorm_s(s))
-                s, z_local, z_spec = distributed_pairformer_stack_single_bridge_update(
-                    self.pairformer_stack,
-                    s,
-                    z_local,
-                    mesh,
-                    pair_mask=None,
-                    return_local_pair=True,
-                    z_spec=z_spec,
-                )
-
-        input_feature_dict["_foldcp_pair_z_spec"] = z_spec
-        input_feature_dict["_foldcp_pair_is_local"] = True
-        return s_inputs, s, z_local.contiguous()
 
     def run_sample_diffusion_stage(
         self,
@@ -970,40 +696,29 @@ class OpenDDE(nn.Module):
         s_inputs: torch.Tensor,
         s: torch.Tensor,
         z: torch.Tensor,
-        pair_z_spec: Optional[Any],
         cache: dict[str, Any],
         N_sample: int,
         noise_schedule: Any,
         chunk_size: Optional[int],
-        inplace_safe: bool,
     ) -> torch.Tensor:
-        sample_pair_z_spec = cache["pair_z_spec"]
-        if sample_pair_z_spec is None and cache["pair_z"] is None:
-            sample_pair_z_spec = pair_z_spec
-        sample_input_feature_dict = input_feature_dict
-        sample_pair_z = cache["pair_z"]
-        sample_z_trunk = None if sample_pair_z is not None else z
         rollout_seed = input_feature_dict.get("inference_seed")
         if isinstance(rollout_seed, torch.Tensor):
             rollout_seed = int(rollout_seed.detach().cpu().item())
         elif rollout_seed is not None:
             rollout_seed = int(rollout_seed)
-
         pred_dict["coordinate"] = self.sample_diffusion(
             denoise_net=self.diffusion_module,
-            input_feature_dict=sample_input_feature_dict,
+            input_feature_dict=input_feature_dict,
             s_inputs=s_inputs,
             s_trunk=s,
-            z_trunk=sample_z_trunk,
-            pair_z=sample_pair_z,
-            pair_z_spec=sample_pair_z_spec,
+            z_trunk=None if cache["pair_z"] is not None else z,
+            pair_z=cache["pair_z"],
             p_lm=cache["p_lm/c_l"][0],
             c_l=cache["p_lm/c_l"][1],
             N_sample=N_sample,
             noise_schedule=noise_schedule,
             attn_chunk_size=chunk_size,
             diffusion_chunk_size=self.configs.infer_setting.sample_diffusion_chunk_size,
-            inplace_safe=inplace_safe,
             enable_efficient_fusion=self.enable_efficient_fusion,
             rollout_seed=rollout_seed,
         )
@@ -1046,90 +761,43 @@ class OpenDDE(nn.Module):
             sample_diffusion
         )(**_configs, **kwargs)
 
-
-    @staticmethod
-    def _foldcp_is_non_output_rank() -> bool:
-        return (
-            os.environ.get("OPENDDE_FOLDCP_MODE", "single") == "distributed"
-            and torch.distributed.is_available()
-            and torch.distributed.is_initialized()
-            and torch.distributed.get_rank() != 0
-        )
-
-    def prepare_diffusion_cache_for_sampling(
+    def prepare_diffusion_cache(
         self,
         *,
         input_feature_dict: dict[str, Any],
         z: torch.Tensor,
-        foldcp_mesh: Optional[Any],
-        diffusion_z_spec: Optional[Any],
     ) -> dict[str, Any]:
-        cache: dict[str, Any] = {"pair_z_spec": None}
+        cache: dict[str, Any] = {}
         if self.enable_diffusion_shared_vars_cache:
-            if foldcp_mesh is not None and diffusion_z_spec is not None:
-                cache["pair_z"], cache["pair_z_spec"] = autocasting_disable_decorator(
-                    self.configs.skip_amp.sample_diffusion
-                )(
-                    self.diffusion_module.diffusion_conditioning.prepare_cache_foldcp_local
-                )(
-                    input_feature_dict["relp"],
-                    z,
-                    diffusion_z_spec,
-                    foldcp_mesh,
-                    False,
-                )
-            else:
-                cache["pair_z"] = autocasting_disable_decorator(
-                    self.configs.skip_amp.sample_diffusion
-                )(self.diffusion_module.diffusion_conditioning.prepare_cache)(
-                    input_feature_dict["relp"], z, False
-                )
-            if os.environ.get("OPENDDE_FOLDCP_MODE", "single") == "distributed":
-                cache["p_lm/c_l"] = [None, None]
-            else:
-                cache["p_lm/c_l"] = autocasting_disable_decorator(
-                    self.configs.skip_amp.sample_diffusion
-                )(self.diffusion_module.atom_attention_encoder.prepare_cache)(
-                    ref_pos=input_feature_dict["ref_pos"],
-                    ref_charge=input_feature_dict["ref_charge"],
-                    ref_mask=input_feature_dict["ref_mask"],
-                    ref_element=input_feature_dict["ref_element"],
-                    ref_atom_name_chars=input_feature_dict["ref_atom_name_chars"],
-                    atom_to_token_idx=input_feature_dict["atom_to_token_idx"],
-                    d_lm=input_feature_dict["d_lm"],
-                    v_lm=input_feature_dict["v_lm"],
-                    pad_info=input_feature_dict["pad_info"],
-                    r_l=True,
-                    z=cache["pair_z"],
-                    inplace_safe=False,
-                )
+            cache["pair_z"] = autocasting_disable_decorator(
+                self.configs.skip_amp.sample_diffusion
+            )(self.diffusion_module.diffusion_conditioning.prepare_cache)(
+                input_feature_dict["relp"], z
+            )
+            cache["p_lm/c_l"] = autocasting_disable_decorator(
+                self.configs.skip_amp.sample_diffusion
+            )(self.diffusion_module.atom_attention_encoder.prepare_cache)(
+                ref_pos=input_feature_dict["ref_pos"],
+                ref_charge=input_feature_dict["ref_charge"],
+                ref_mask=input_feature_dict["ref_mask"],
+                ref_element=input_feature_dict["ref_element"],
+                ref_atom_name_chars=input_feature_dict["ref_atom_name_chars"],
+                atom_to_token_idx=input_feature_dict["atom_to_token_idx"],
+                d_lm=input_feature_dict["d_lm"],
+                v_lm=input_feature_dict["v_lm"],
+                pad_info=input_feature_dict["pad_info"],
+                r_l=True,
+                z=cache["pair_z"],
+            )
         else:
             cache["pair_z"] = None
             cache["p_lm/c_l"] = [None, None]
         return cache
 
     def compute_distogram_contact_probs(
-        self,
-        pair_z: torch.Tensor,
-        pair_z_spec: Optional[Any] = None,
+        self, pair_z: torch.Tensor
     ) -> Optional[torch.Tensor]:
         bin_params = sample_confidence.get_bin_params(self.configs.confidence.distogram)
-        mesh = self._maybe_foldcp_mesh()
-        if mesh is not None:
-            if pair_z_spec is not None:
-                return self.distogram_head.contact_probs_foldcp_local(
-                    z_pair_local=pair_z,
-                    z_pair_spec=pair_z_spec,
-                    mesh=mesh,
-                    gather_to_rank0_only=True,
-                    **bin_params,
-                )
-            return self.distogram_head.contact_probs_foldcp_from_full_pair(
-                z_pair=pair_z,
-                mesh=mesh,
-                gather_to_rank0_only=True,
-                **bin_params,
-            )
         return sample_confidence.compute_contact_prob(
             distogram_logits=self.distogram_head(pair_z),
             **bin_params,
@@ -1140,71 +808,11 @@ class OpenDDE(nn.Module):
         *,
         pred_dict: dict[str, Any],
         pair_z: torch.Tensor,
-        pair_z_spec: Optional[Any],
     ) -> Optional[torch.Tensor]:
         pred_dict["contact_probs"] = autocasting_disable_decorator(True)(
             self.compute_distogram_contact_probs
-        )(
-            pair_z,
-            pair_z_spec=pair_z_spec,
-        )
+        )(pair_z)
         return pred_dict["contact_probs"]
-
-    def run_post_confidence_outputs_stage(
-        self,
-        *,
-        pred_dict: dict[str, Any],
-        input_feature_dict: dict[str, Any],
-        pair_input_feature_dict: dict[str, Any],
-        pair_z: torch.Tensor,
-        N_cycle: int,
-    ) -> dict[str, Any]:
-        del pair_z
-        torch.cuda.empty_cache()
-
-        self.add_shape_complementarity_predictions(
-            pred_dict=pred_dict,
-            input_feature_dict=pair_input_feature_dict,
-            coordinate=pred_dict["coordinate"],
-            label_dict=None,
-        )
-
-        residue_confidence_inputs = self.get_residue_level_confidence_inputs(
-            input_feature_dict=pair_input_feature_dict,
-            pae_logits=pred_dict["pae"],
-            pde_logits=pred_dict["pde"],
-            contact_probs=pred_dict.get(
-                "per_sample_contact_probs", pred_dict["contact_probs"]
-            ),
-            target_device=pred_dict["plddt"].device,
-        )
-        self.replace_public_pair_logits_with_residue_level(
-            pred_dict=pred_dict,
-            residue_confidence_inputs=residue_confidence_inputs,
-        )
-        (
-            pred_dict["summary_confidence"],
-            pred_dict["full_data"],
-        ) = autocasting_disable_decorator(True)(
-            sample_confidence.compute_full_data_and_summary
-        )(
-            configs=self.configs,
-            pae_logits=residue_confidence_inputs["pae_logits"],
-            plddt_logits=pred_dict["plddt"],
-            pde_logits=residue_confidence_inputs["pde_logits"],
-            contact_probs=residue_confidence_inputs["contact_probs"],
-            token_asym_id=residue_confidence_inputs["token_asym_id"],
-            token_has_frame=residue_confidence_inputs["token_has_frame"],
-            atom_coordinate=pred_dict["coordinate"],
-            atom_to_token_idx=residue_confidence_inputs["atom_to_token_idx"],
-            atom_is_polymer=1 - input_feature_dict["is_ligand"],
-            N_recycle=N_cycle,
-            interested_atom_mask=None,
-            return_full_data=bool(getattr(self.configs, "need_atom_confidence", False)),
-            mol_id=None,
-            elements_one_hot=None,
-        )
-        return pred_dict
 
     def run_confidence_head(self, *args: Any, **kwargs: Any) -> Any:
         """
@@ -1225,12 +833,10 @@ class OpenDDE(nn.Module):
         s_inputs: torch.Tensor,
         s_trunk: torch.Tensor,
         z_trunk: torch.Tensor,
-        z_trunk_spec: Optional[Any],
         pair_mask: Optional[torch.Tensor],
         x_pred_coords: torch.Tensor,
         triangle_multiplicative: str,
         triangle_attention: str,
-        inplace_safe: bool,
         chunk_size: Optional[int],
     ) -> tuple[
         Optional[torch.Tensor],
@@ -1243,12 +849,10 @@ class OpenDDE(nn.Module):
             s_inputs=s_inputs,
             s_trunk=s_trunk,
             z_trunk=z_trunk,
-            z_trunk_spec=z_trunk_spec,
             pair_mask=pair_mask,
             x_pred_coords=x_pred_coords,
             triangle_multiplicative=triangle_multiplicative,
             triangle_attention=triangle_attention,
-            inplace_safe=inplace_safe,
             chunk_size=chunk_size,
         )
         self.update_confidence_predictions(
@@ -1298,25 +902,27 @@ class OpenDDE(nn.Module):
         pred_dict["contact_probs"] = residue_confidence_inputs["contact_probs"]
         pred_dict.pop("per_sample_contact_probs", None)
 
-    def run_post_confidence_outputs_stage(
+    def finish_predictions(
         self,
         *,
         pred_dict: dict[str, Any],
         input_feature_dict: dict[str, Any],
         pair_input_feature_dict: dict[str, Any],
-        pair_z: torch.Tensor,
         N_cycle: int,
+        label_dict: Optional[dict[str, Any]],
+        is_inference: bool,
     ) -> dict[str, Any]:
-        del pair_z
-        torch.cuda.empty_cache()
+        """Shape complementarity, residue-level pair confidence and confidence summaries.
 
+        Evaluation also scores clashes and the labelled ligand; inference returns
+        the summaries on the CPU, with per-atom data when ``need_atom_confidence``.
+        """
         self.add_shape_complementarity_predictions(
             pred_dict=pred_dict,
             input_feature_dict=pair_input_feature_dict,
             coordinate=pred_dict["coordinate"],
-            label_dict=None,
+            label_dict=label_dict,
         )
-
         residue_confidence_inputs = self.get_residue_level_confidence_inputs(
             input_feature_dict=pair_input_feature_dict,
             pae_logits=pred_dict["pae"],
@@ -1347,78 +953,18 @@ class OpenDDE(nn.Module):
             atom_to_token_idx=residue_confidence_inputs["atom_to_token_idx"],
             atom_is_polymer=1 - input_feature_dict["is_ligand"],
             N_recycle=N_cycle,
-            interested_atom_mask=None,
-            return_full_data=bool(
-                getattr(self.configs, "need_atom_confidence", False)
+            interested_atom_mask=(
+                None if label_dict is None else label_dict.get("interested_ligand_mask")
             ),
-            mol_id=None,
-            elements_one_hot=None,
+            return_full_data=is_inference
+            and bool(getattr(self.configs, "need_atom_confidence", False)),
+            mol_id=None if is_inference else input_feature_dict["mol_id"],
+            elements_one_hot=None
+            if is_inference
+            else input_feature_dict["ref_element"],
+            offload_to_cpu=is_inference,
         )
         return pred_dict
-
-    def main_inference_loop(
-        self,
-        input_feature_dict: dict[str, Any],
-        N_cycle: int,
-        inplace_safe: bool = True,
-        chunk_size: Optional[int] = 4,
-        N_model_seed: int = 1,
-    ) -> tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any]]:
-        """
-        Main inference loop, optionally evaluating multiple model seeds.
-
-        Args:
-            input_feature_dict (dict[str, Any]): Input features dictionary.
-            N_cycle (int): Number of cycles.
-            inplace_safe (bool): Whether to use inplace operations safely. Defaults to True.
-            chunk_size (Optional[int]): Chunk size for memory-efficient operations. Defaults to 4.
-            N_model_seed (int): Number of model seeds. Defaults to 1.
-        Returns:
-            tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any]]: Prediction, log, and time dictionaries.
-        """
-        if N_model_seed > 1:
-            pred_dicts = []
-            log_dicts = []
-            time_trackers = []
-            for _ in range(N_model_seed):
-                pred_dict, log_dict, time_tracker = self._main_inference_loop(
-                    input_feature_dict=copy.deepcopy(input_feature_dict),
-                    N_cycle=N_cycle,
-                    inplace_safe=inplace_safe,
-                    chunk_size=chunk_size,
-                )
-                pred_dicts.append(pred_dict)
-                log_dicts.append(log_dict)
-                time_trackers.append(time_tracker)
-
-            # Combine outputs of multiple models
-            def _cat(dict_list, key):
-                return torch.cat([x[key] for x in dict_list], dim=0)
-
-            def _list_join(dict_list, key):
-                return sum([x[key] for x in dict_list], [])
-
-            all_pred_dict = {
-                "coordinate": _cat(pred_dicts, "coordinate"),
-                "summary_confidence": _list_join(pred_dicts, "summary_confidence"),
-                "full_data": _list_join(pred_dicts, "full_data"),
-                "plddt": _cat(pred_dicts, "plddt"),
-                "pae": _cat(pred_dicts, "pae"),
-                "pde": _cat(pred_dicts, "pde"),
-                "resolved": _cat(pred_dicts, "resolved"),
-            }
-
-            all_log_dict = simple_merge_dict_list(log_dicts)
-            all_time_dict = simple_merge_dict_list(time_trackers)
-            return all_pred_dict, all_log_dict, all_time_dict
-        else:
-            # Single seed inference - delegate to _main_inference_loop
-            return self._main_inference_loop(
-                input_feature_dict=input_feature_dict,
-                N_cycle=N_cycle,
-                inplace_safe=inplace_safe,
-                chunk_size=chunk_size,
-            )
 
     def _get_dynamic_chunk_size(self, N_token: int) -> Optional[int]:
         """
@@ -1447,15 +993,147 @@ class OpenDDE(nn.Module):
         # For token counts larger than the largest threshold, use smallest chunk_size
         return 32  # extreme case for very large proteins
 
-    def _main_inference_loop(
+    def _trunk_with_cache(
         self,
         input_feature_dict: dict[str, Any],
         N_cycle: int,
-        inplace_safe: bool = True,
+        chunk_size: Optional[int] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """get_pairformer_output with an optional on-disk cache of its result
+        (OPENDDE_TRUNK_CACHE=<dir>, OPENDDE_TRUNK_CACHE_MODE=r|w|rw).
+
+        The trunk does not read any TFG guidance feature (user_* or
+        _TFG_ONLY_FEATURES), so the cache key hashes every other input tensor
+        plus N_cycle before the trunk runs. Entries the trunk adds to
+        input_feature_dict (d_lm, v_lm, pad_info, ...) are stored and restored
+        alongside (s_inputs, s, z).
+        """
+        cache_dir = os.environ.get("OPENDDE_TRUNK_CACHE")
+        if not cache_dir or getattr(self, "N_model_seed", 1) > 1:
+            return self.get_pairformer_output(
+                input_feature_dict=input_feature_dict,
+                N_cycle=N_cycle,
+                chunk_size=chunk_size,
+            )
+
+        mode = os.environ.get("OPENDDE_TRUNK_CACHE_MODE", "rw")
+        if mode not in ("r", "w", "rw"):
+            raise ValueError("OPENDDE_TRUNK_CACHE_MODE must be r, w or rw")
+        h = hashlib.sha256()
+        h.update(("cycle=%d;" % N_cycle).encode())
+        for k in sorted(input_feature_dict.keys()):
+            v = input_feature_dict[k]
+            if (
+                k.startswith("user_")
+                or k in _TFG_ONLY_FEATURES
+                or not torch.is_tensor(v)
+            ):
+                continue
+            h.update(k.encode())
+            h.update(str(tuple(v.shape)).encode())
+            h.update(str(v.dtype).encode())
+            h.update(
+                v.detach()
+                .cpu()
+                .contiguous()
+                .reshape(-1)
+                .view(torch.uint8)
+                .numpy()
+                .tobytes()
+                if v.numel()
+                else b""
+            )
+        key = h.hexdigest()[:32]
+        if os.environ.get("OPENDDE_TRUNK_CACHE_DEBUG") == "1":
+            dbg = {}
+            for k in sorted(input_feature_dict.keys()):
+                v = input_feature_dict[k]
+                if torch.is_tensor(v):
+                    dbg[k] = (
+                        hashlib.sha256(
+                            v.detach()
+                            .cpu()
+                            .contiguous()
+                            .reshape(-1)
+                            .view(torch.uint8)
+                            .numpy()
+                            .tobytes()
+                        ).hexdigest()[:8]
+                        if v.numel()
+                        else "empty"
+                    )
+                else:
+                    dbg[k] = "nontensor:" + type(v).__name__
+            logger.info("TRUNK_CACHE_DEBUG key=%s %s", key, json.dumps(dbg))
+            if os.environ.get("OPENDDE_TRUNK_ONLY") == "1":
+                raise RuntimeError("TRUNK_ONLY: stopped after the cache key")
+        path = os.path.join(cache_dir, key + ".pt")
+        dev = input_feature_dict["residue_index"].device
+
+        def _to(x, device):
+            if torch.is_tensor(x):
+                return x.to(device)
+            if isinstance(x, dict):
+                return {a: _to(b, device) for a, b in x.items()}
+            if isinstance(x, (list, tuple)):
+                return type(x)(_to(b, device) for b in x)
+            return x
+
+        if "r" in mode and os.path.exists(path):
+            t0 = time.time()
+            try:
+                blob = torch.load(path, map_location="cpu", weights_only=False)
+                s_inputs, s, z = _to(blob["out"], dev)
+                restored = {k: _to(v, dev) for k, v in blob["new_keys"].items()}
+            except (
+                Exception
+            ) as exc:  # a damaged or incompatible file must not stop the run
+                logger.warning(
+                    "TRUNK_CACHE unreadable key=%s (%r); recomputing", key, exc
+                )
+            else:
+                input_feature_dict.update(restored)
+                logger.info("TRUNK_CACHE hit key=%s load=%.2fs", key, time.time() - t0)
+                return s_inputs, s, z
+        keys_before = set(input_feature_dict.keys())
+        out = self.get_pairformer_output(
+            input_feature_dict=input_feature_dict,
+            N_cycle=N_cycle,
+            chunk_size=chunk_size,
+        )
+        if "w" in mode:
+            t0 = time.time()
+            tmp = path + ".tmp%d" % os.getpid()
+            try:
+                os.makedirs(cache_dir, exist_ok=True)
+                new_keys = {
+                    k: _to(input_feature_dict[k], "cpu")
+                    for k in input_feature_dict
+                    if k not in keys_before
+                }
+                torch.save({"out": _to(tuple(out), "cpu"), "new_keys": new_keys}, tmp)
+                os.replace(tmp, path)
+            except Exception as exc:  # the trunk result is already in hand: a full disk must not discard it
+                logger.warning("TRUNK_CACHE not saved key=%s (%r)", key, exc)
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            else:
+                logger.info(
+                    "TRUNK_CACHE saved key=%s new_keys=%s save=%.2fs",
+                    key,
+                    sorted(new_keys),
+                    time.time() - t0,
+                )
+        return out
+
+    def main_inference_loop(
+        self,
+        input_feature_dict: dict[str, Any],
+        N_cycle: int,
         chunk_size: Optional[int] = 4,
     ) -> tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any]]:
         """
-        Main inference loop (single model seed) for the Alphafold3 model.
+        Inference forward: trunk, diffusion sampling, confidence.
 
         Returns:
             tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any]]: Prediction, log, and time dictionaries.
@@ -1463,65 +1141,51 @@ class OpenDDE(nn.Module):
         step_st = time.time()
         N_token = input_feature_dict["residue_index"].shape[-1]
 
-        # Apply dynamic chunk_size if enabled (otherwise keep the passed chunk_size)
+        # With dynamic chunking the token count picks the chunk size.
         dynamic_chunk_size = (
             hasattr(self.configs.infer_setting, "dynamic_chunk_size")
             and self.configs.infer_setting.dynamic_chunk_size
         )
         if dynamic_chunk_size:
             chunk_size = self._get_dynamic_chunk_size(N_token)
-        # If dynamic chunking is disabled, chunk_size keeps its original value from the function parameter
 
         log_dict = {}
         pred_dict = {}
         time_tracker = {}
-        with self._foldcp_stage_context("opendde_pairformer_trunk", N_token):
-            s_inputs, s, z = self.get_pairformer_output(
-                input_feature_dict=input_feature_dict,
-                N_cycle=N_cycle,
-                inplace_safe=inplace_safe,
-                chunk_size=chunk_size,
-            )
-        if self._maybe_foldcp_mesh() is not None and s_inputs.is_cuda:
-            torch.cuda.empty_cache()
+        s_inputs, s, z = self._trunk_with_cache(
+            input_feature_dict=input_feature_dict,
+            N_cycle=N_cycle,
+            chunk_size=chunk_size,
+        )
         residue_input_feature_dict = input_feature_dict
         residue_s_inputs, residue_s, residue_z = s_inputs, s, z
         structural_chunk_size = chunk_size
-        if dynamic_chunk_size and self.enable_structural_token_expansion:
+        if self.enable_structural_token_expansion and dynamic_chunk_size:
             structural_chunk_size = self._get_dynamic_chunk_size(
                 input_feature_dict["parent_residue_idx"].shape[-1]
             )
-        with self._foldcp_stage_context("opendde_structural_token_expansion", N_token):
-            input_feature_dict, s_inputs, s, z = self.expand_to_structural_tokens(
-                input_feature_dict=input_feature_dict,
-                s_inputs=s_inputs,
-                s=s,
-                z=z,
-                inplace_safe=inplace_safe,
-                chunk_size=structural_chunk_size,
-            )
-        with self._foldcp_stage_context("opendde_pair_output_branch", N_token):
-            (
-                pair_input_feature_dict,
-                pair_s_inputs,
-                pair_s,
-                pair_z,
-            ) = self.select_pair_output_branch(
-                residue_feature_dict=residue_input_feature_dict,
-                residue_s_inputs=residue_s_inputs,
-                residue_s=residue_s,
-                residue_z=residue_z,
-                structural_feature_dict=input_feature_dict,
-                structural_s_inputs=s_inputs,
-                structural_s=s,
-                structural_z=z,
-            )
-        foldcp_mesh = self._maybe_foldcp_mesh()
-        pair_z_spec = pair_input_feature_dict.get("_foldcp_pair_z_spec")
-        diffusion_z_spec = input_feature_dict.get("_foldcp_pair_z_spec")
-        if foldcp_mesh is None:
-            pair_z_spec = None
-            diffusion_z_spec = None
+        input_feature_dict, s_inputs, s, z = self.expand_to_structural_tokens(
+            input_feature_dict=input_feature_dict,
+            s_inputs=s_inputs,
+            s=s,
+            z=z,
+            chunk_size=structural_chunk_size,
+        )
+        (
+            pair_input_feature_dict,
+            pair_s_inputs,
+            pair_s,
+            pair_z,
+        ) = self.select_pair_output_branch(
+            residue_feature_dict=residue_input_feature_dict,
+            residue_s_inputs=residue_s_inputs,
+            residue_s=residue_s,
+            residue_z=residue_z,
+            structural_feature_dict=input_feature_dict,
+            structural_s_inputs=s_inputs,
+            structural_s=s,
+            structural_z=z,
+        )
         del residue_input_feature_dict, residue_s_inputs, residue_s, residue_z
         if dynamic_chunk_size:
             chunk_size = structural_chunk_size
@@ -1534,7 +1198,6 @@ class OpenDDE(nn.Module):
                 "deletion_value",
                 "profile",
                 "deletion_mean",
-                # "token_bonds",
             ]:
                 keys_to_delete.append(key)
 
@@ -1542,92 +1205,65 @@ class OpenDDE(nn.Module):
             del input_feature_dict[key]
         step_trunk = time.time()
         time_tracker.update({"pairformer": step_trunk - step_st})
-        with self._foldcp_stage_context("opendde_pre_sample_p2p_warmup", N_token):
-            self._foldcp_cleanup_before_p2p_warmup()
-            if (
-                foldcp_mesh is not None
-                and (diffusion_z_spec is not None or pair_z_spec is not None)
-                and s_inputs.is_cuda
-            ):
-                self.diffusion_module.atom_attention_encoder._warmup_foldcp_atom_window_p2p(
-                    mesh=foldcp_mesh,
-                    device=s_inputs.device,
-                    dtype=s_inputs.dtype,
-                )
         # Sample diffusion
         # [..., N_sample, N_atom, 3]
         N_sample = self.configs.sample_diffusion["N_sample"]
         N_step = self.configs.sample_diffusion["N_step"]
 
         noise_schedule = self.inference_noise_scheduler(
-            N_step=N_step, device=s_inputs.device, dtype=s_inputs.dtype
+            N_step=N_step,
+            device=s_inputs.device,
+            dtype=s_inputs.dtype,
         )
-        with self._foldcp_stage_context("opendde_diffusion_cache", N_token):
-            cache = self.prepare_diffusion_cache_for_sampling(
-                input_feature_dict=input_feature_dict,
-                z=z,
-                foldcp_mesh=foldcp_mesh,
-                diffusion_z_spec=diffusion_z_spec,
-            )
-        if foldcp_mesh is not None and s_inputs.is_cuda:
-            torch.cuda.empty_cache()
-        with self._foldcp_stage_context("opendde_sample_diffusion", N_token):
-            self.run_sample_diffusion_stage(
-                pred_dict=pred_dict,
-                input_feature_dict=input_feature_dict,
-                s_inputs=s_inputs,
-                s=s,
-                z=z,
-                pair_z_spec=pair_z_spec,
-                cache=cache,
-                N_sample=N_sample,
-                noise_schedule=noise_schedule,
-                chunk_size=chunk_size,
-                inplace_safe=inplace_safe,
-            )
+        cache = self.prepare_diffusion_cache(
+            input_feature_dict=input_feature_dict,
+            z=z,
+        )
+        self.run_sample_diffusion_stage(
+            pred_dict=pred_dict,
+            input_feature_dict=input_feature_dict,
+            s_inputs=s_inputs,
+            s=s,
+            z=z,
+            cache=cache,
+            N_sample=N_sample,
+            noise_schedule=noise_schedule,
+            chunk_size=chunk_size,
+        )
+        del cache
 
         step_diffusion = time.time()
         time_tracker.update({"diffusion": step_diffusion - step_trunk})
         # Distogram contact probabilities are the only public output needed here.
-        # In distributed mode, avoid materializing full [N, N, bins] logits.
-        with self._foldcp_stage_context("opendde_distogram_contact", N_token):
-            self.run_distogram_contact_stage(
-                pred_dict=pred_dict,
-                pair_z=pair_z,
-                pair_z_spec=pair_z_spec,
-            )  # [N_token, N_token] on output rank; None on non-output CP ranks.
+        self.run_distogram_contact_stage(
+            pred_dict=pred_dict,
+            pair_z=pair_z,
+        )  # [N_token, N_token]
 
         # Confidence logits
-        with self._foldcp_stage_context("opendde_confidence_head", N_token):
-            self.run_confidence_head_stage(
-                pred_dict=pred_dict,
-                input_feature_dict=pair_input_feature_dict,
-                s_inputs=pair_s_inputs,
-                s_trunk=pair_s,
-                z_trunk=pair_z,
-                z_trunk_spec=pair_z_spec,
-                pair_mask=None,
-                x_pred_coords=pred_dict["coordinate"],
-                triangle_multiplicative=self.configs.triangle_multiplicative,
-                triangle_attention=self.configs.triangle_attention,
-                inplace_safe=inplace_safe,
-                chunk_size=chunk_size,
-            )
+        self.run_confidence_head_stage(
+            pred_dict=pred_dict,
+            input_feature_dict=pair_input_feature_dict,
+            s_inputs=pair_s_inputs,
+            s_trunk=pair_s,
+            z_trunk=pair_z,
+            pair_mask=None,
+            x_pred_coords=pred_dict["coordinate"],
+            triangle_multiplicative=self.configs.triangle_multiplicative,
+            triangle_attention=self.configs.triangle_attention,
+            chunk_size=chunk_size,
+        )
         step_confidence = time.time()
         time_tracker.update({"confidence": step_confidence - step_diffusion})
         time_tracker.update({"model_forward": time.time() - step_st})
-        if self._foldcp_is_non_output_rank():
-            return pred_dict, log_dict, time_tracker
-
-        with self._foldcp_stage_context("opendde_post_confidence_outputs", N_token):
-            self.run_post_confidence_outputs_stage(
-                pred_dict=pred_dict,
-                input_feature_dict=input_feature_dict,
-                pair_input_feature_dict=pair_input_feature_dict,
-                pair_z=pair_z,
-                N_cycle=N_cycle,
-            )
-
+        self.finish_predictions(
+            pred_dict=pred_dict,
+            input_feature_dict=input_feature_dict,
+            pair_input_feature_dict=pair_input_feature_dict,
+            N_cycle=N_cycle,
+            label_dict=None,
+            is_inference=True,
+        )
         return pred_dict, log_dict, time_tracker
 
     def forward(
@@ -1636,41 +1272,57 @@ class OpenDDE(nn.Module):
         label_full_dict: Optional[dict[str, Any]] = None,
         label_dict: Optional[dict[str, Any]] = None,
         mode: str = "inference",
-        disable_inplace: bool = False,
+    ) -> tuple[dict[str, torch.Tensor], Optional[dict[str, Any]], dict[str, Any]]:
+        """Run one inference forward pass with this model's TF32 policy scoped to the call."""
+
+        # Minimal embedded/test model objects may intentionally omit the
+        # inference-only policy field. In that case preserve the host's active
+        # matmul policy rather than inventing a new one.
+        enable_tf32 = getattr(
+            self.configs,
+            "enable_tf32",
+            torch.backends.cuda.matmul.allow_tf32,
+        )
+        with _tf32_runtime_scope(enable_tf32):
+            return OpenDDE._forward_impl(
+                self,
+                input_feature_dict=input_feature_dict,
+                label_full_dict=label_full_dict,
+                label_dict=label_dict,
+                mode=mode,
+            )
+
+    def _forward_impl(
+        self,
+        input_feature_dict: dict[str, Any],
+        label_full_dict: Optional[dict[str, Any]] = None,
+        label_dict: Optional[dict[str, Any]] = None,
+        mode: str = "inference",
     ) -> tuple[dict[str, torch.Tensor], Optional[dict[str, Any]], dict[str, Any]]:
         """
         Forward pass for structure prediction.
 
         Args:
             input_feature_dict (dict[str, Any]): Input features dictionary.
-            label_full_dict: Kept for checkpoint/API compatibility; ignored.
-            label_dict: Kept for checkpoint/API compatibility; ignored.
-            mode: Only "inference" is supported.
+            label_full_dict: Unused; kept for call compatibility.
+            label_dict: Unused; kept for call compatibility.
+            mode: Must be "inference".
 
         Returns:
-            tuple[dict[str, torch.Tensor], dict[str, Any], dict[str, Any]]:
+            tuple[dict[str, torch.Tensor], Optional[dict[str, Any]], dict[str, Any]]:
                 Prediction, ignored label dictionary, and log dictionary.
         """
-
+        del label_full_dict
         if mode != "inference":
-            raise ValueError("OpenDDE only supports mode='inference'.")
+            raise ValueError(f"Unsupported OpenDDE mode: {mode!r}")
 
-        not_use_gradient = not torch.is_grad_enabled()
-        inplace_safe = not_use_gradient and (not disable_inplace)
-
-        lazy_relp = os.environ.get("OPENDDE_FOLDCP_MODE") == "distributed"
-        input_feature_dict = self.relative_position_encoding.generate_relp(
-            input_feature_dict,
-            lazy=lazy_relp,
+        input_feature_dict = update_input_feature_dict(
+            self.relative_position_encoding.generate_relp(input_feature_dict)
         )
-        input_feature_dict = update_input_feature_dict(input_feature_dict)
-
         pred_dict, log_dict, time_tracker = self.main_inference_loop(
             input_feature_dict=input_feature_dict,
             N_cycle=self.N_cycle,
-            inplace_safe=inplace_safe,
             chunk_size=self.configs.infer_setting.chunk_size,
-            N_model_seed=self.N_model_seed,
         )
         log_dict.update({"time": time_tracker})
 

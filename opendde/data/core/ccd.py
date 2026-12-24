@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 import copy
 import functools
 from collections import defaultdict
@@ -34,10 +36,26 @@ def set_ccd_cache_paths(
     """Set CCD cache paths and clear path-dependent caches."""
     global _ccd_rdkit_mols
 
-    if components_file is not None:
-        data_configs["ccd_components_file"] = str(components_file)
-    if rdkit_mol_pkl is not None:
-        data_configs["ccd_components_rdkit_mol_file"] = str(rdkit_mol_pkl)
+    next_components_file = (
+        str(components_file)
+        if components_file is not None
+        else str(data_configs["ccd_components_file"])
+    )
+    next_rdkit_mol_pkl = (
+        str(rdkit_mol_pkl)
+        if rdkit_mol_pkl is not None
+        else str(data_configs["ccd_components_rdkit_mol_file"])
+    )
+    if next_components_file == str(
+        data_configs["ccd_components_file"]
+    ) and next_rdkit_mol_pkl == str(data_configs["ccd_components_rdkit_mol_file"]):
+        # Directory inference constructs one dataset per source JSON. Keeping
+        # the same asset paths must not evict and reload the large CCD caches
+        # for every otherwise independent input file.
+        return
+
+    data_configs["ccd_components_file"] = next_components_file
+    data_configs["ccd_components_rdkit_mol_file"] = next_rdkit_mol_pkl
 
     biotite_load_ccd_cif.cache_clear()
     get_component_atom_array.cache_clear()
@@ -45,6 +63,15 @@ def set_ccd_cache_paths(
     get_mol_type.cache_clear()
     get_ccd_ref_info.cache_clear()
     _ccd_rdkit_mols = {}
+
+
+def get_ccd_cache_paths() -> tuple[str, str]:
+    """Return the currently published process-wide CCD asset paths."""
+
+    return (
+        str(data_configs["ccd_components_file"]),
+        str(data_configs["ccd_components_rdkit_mol_file"]),
+    )
 
 
 @functools.lru_cache
@@ -187,12 +214,6 @@ def get_mol_type(ccd_code: str) -> str:
     if "RNA" in link_type:
         return "rna"
     return "ligand"
-
-
-def get_all_ccd_code() -> list[str]:
-    """get all ccd code from components file"""
-    ccd_cif = biotite_load_ccd_cif()
-    return list(ccd_cif.keys())
 
 
 _ccd_rdkit_mols: dict[str, Chem.Mol] = {}
@@ -428,9 +449,10 @@ def add_inter_residue_bonds(
         atom_array.bonds = inter_bonds
         return atom_array
 
-    select_mask = np.ones(len(inter_bonds._bonds), dtype=bool)
+    inter_bond_array = inter_bonds.as_array()
+    select_mask = np.ones(len(inter_bond_array), dtype=bool)
     if exclude_struct_conn_pairs:
-        for b_idx, (atom_i, atom_j, b_type) in enumerate(inter_bonds._bonds):
+        for b_idx, (atom_i, atom_j, b_type) in enumerate(inter_bond_array):
             atom_k = atom_i if atom_array.atom_name[atom_i] in ("N", "O3'") else atom_j
             bonds, types = atom_array.bonds.get_bonds(atom_k)
             if len(bonds) == 0:
@@ -450,7 +472,7 @@ def add_inter_residue_bonds(
             logger.warning(
                 "label_asym_id not found, far inter chain bonds will not be removed"
             )
-        for b_idx, (atom_i, atom_j, b_type) in enumerate(inter_bonds._bonds):
+        for b_idx, (atom_i, atom_j, b_type) in enumerate(inter_bond_array):
             if atom_array.label_asym_id[atom_i] != atom_array.label_asym_id[atom_j]:
                 coord_i = atom_array.coord[atom_i]
                 coord_j = atom_array.coord[atom_j]
@@ -458,15 +480,18 @@ def add_inter_residue_bonds(
                     select_mask[b_idx] = False
 
     # filter out removed_inter_bonds from atom_array.bonds
-    remove_bonds = inter_bonds._bonds[~select_mask]
-    remove_mask = np.isin(atom_array.bonds._bonds[:, 0], remove_bonds[:, 0]) & np.isin(
-        atom_array.bonds._bonds[:, 1], remove_bonds[:, 1]
+    remove_bonds = inter_bond_array[~select_mask]
+    bond_array = atom_array.bonds.as_array()
+    remove_mask = np.isin(bond_array[:, 0], remove_bonds[:, 0]) & np.isin(
+        bond_array[:, 1], remove_bonds[:, 1]
     )
-    atom_array.bonds._bonds = atom_array.bonds._bonds[~remove_mask]
+    bonds = struc.BondList(atom_array.bonds.get_atom_count(), bond_array[~remove_mask])
 
     # merged normal inter_bonds into atom_array.bonds
-    inter_bonds._bonds = inter_bonds._bonds[select_mask]
-    atom_array.bonds = atom_array.bonds.merge(inter_bonds)
+    inter_bonds = struc.BondList(
+        inter_bonds.get_atom_count(), inter_bond_array[select_mask]
+    )
+    atom_array.bonds = bonds.merge(inter_bonds)
     return atom_array
 
 

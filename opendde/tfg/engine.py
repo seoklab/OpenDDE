@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 # Copyright 2024 ByteDance and/or its affiliates.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -36,6 +38,7 @@ import torch
 
 from opendde.tfg.config import TFGConfig, validate_features
 from opendde.tfg.potentials import Potential
+from opendde.tfg.rigid_plan import RigidPlan
 from opendde.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -64,7 +67,9 @@ def _sample_eps(
     """
     if std == 0.0:
         return torch.zeros((1, *shape), device=device, dtype=dtype)
-    return std * torch.randn((k, *shape), device=device, dtype=dtype, generator=generator)
+    return std * torch.randn(
+        (k, *shape), device=device, dtype=dtype, generator=generator
+    )
 
 
 def _logmeanexp(x: torch.Tensor, dim: int) -> torch.Tensor:
@@ -83,10 +88,19 @@ class TFGEngine:
     diffusion sampling step.
     """
 
-    def __init__(self, cfg: TFGConfig, *, device: torch.device, dtype: torch.dtype):
+    def __init__(
+        self,
+        cfg: TFGConfig,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        rigid: Optional[RigidPlan] = None,
+    ):
         self.cfg = cfg
         self.device = device
         self.dtype = dtype
+        # Rigid-body guidance of the clean estimate (its early pass), if any.
+        self.rigid = rigid
 
         # Projection ordering is fixed; pre-sort once to avoid repeated Python
         # sorting overhead inside the diffusion loop.
@@ -301,32 +315,6 @@ class TFGEngine:
                         delta = delta + d
         return delta
 
-    def project(
-        self,
-        coords: torch.Tensor,
-        feats: Mapping[str, Any],
-        *,
-        step_i: int,
-        num_diffusion_steps: int,
-    ) -> torch.Tensor:
-        """Public projection hook.
-
-        This is used when the caller wants to apply projections without running
-        the full TFG-aware diffusion update.
-
-        Args:
-            coords: Coordinates, shape `[*batch, N_atom, 3]`.
-            feats: Feature dict.
-            step_i: 0-based diffusion step index.
-            num_diffusion_steps: Total number of diffusion steps.
-
-        Returns:
-            Projection delta with the same shape as `coords`.
-        """
-        # Map the discrete step index to a continuous time in [0, 1].
-        t = 1.0 - float(step_i) / float(max(1, num_diffusion_steps))
-        return self._project(coords, feats, t=t, step_i=step_i)
-
     def step(
         self,
         denoise_net: Callable,
@@ -344,9 +332,7 @@ class TFGEngine:
         pair_z: torch.Tensor,
         p_lm: torch.Tensor,
         c_l: torch.Tensor,
-        pair_z_spec: Any = None,
         chunk_size: int | None,
-        inplace_safe: bool,
         enable_efficient_fusion: bool,
         torch_generator: Optional[torch.Generator] = None,
     ) -> torch.Tensor:
@@ -370,10 +356,7 @@ class TFGEngine:
             input_feature_dict: Feature dict shared by denoiser and TFG terms.
             s_inputs/s_trunk/z_trunk/pair_z/p_lm/c_l: Model-specific states
                 forwarded to `denoise_net`.
-            pair_z_spec: Optional Fold-CP pair-sharding metadata forwarded to
-                `denoise_net`.
             chunk_size: Optional chunk size to reduce memory use.
-            inplace_safe: Whether `denoise_net` may do in-place ops.
             enable_efficient_fusion: Whether to enable fused kernels.
             torch_generator: Optional RNG used for reproducible stochastic guidance.
 
@@ -412,11 +395,9 @@ class TFGEngine:
                         s_trunk=s_trunk,
                         z_trunk=z_trunk,
                         pair_z=pair_z,
-                        pair_z_spec=pair_z_spec,
                         p_lm=p_lm,
                         c_l=c_l,
                         chunk_size=chunk_size,
-                        inplace_safe=inplace_safe,
                         enable_efficient_fusion=enable_efficient_fusion,
                     )
                     # Estimate log p(x0_pred) (energy-only) and backprop through
@@ -428,13 +409,19 @@ class TFGEngine:
                         t=t,
                         step_i=step_i,
                     )
-                    grad_xt = torch.autograd.grad(
-                        avg_logp.sum(),
-                        x_var,
-                        retain_graph=False,
-                        create_graph=False,
-                        allow_unused=True,
-                    )[0]
+                    # With no active weighted term the energy is a constant
+                    # without a graph: no guidance this step.
+                    grad_xt = (
+                        torch.autograd.grad(
+                            avg_logp.sum(),
+                            x_var,
+                            retain_graph=False,
+                            create_graph=False,
+                            allow_unused=True,
+                        )[0]
+                        if avg_logp.requires_grad
+                        else None
+                    )
                     if grad_xt is None:
                         grad_xt = torch.zeros_like(x_var)
                 xt_shift = grad_xt.detach() * float(self.cfg.rho)
@@ -443,7 +430,7 @@ class TFGEngine:
 
             # 2) denoise with the x_t shift applied
             with torch.no_grad():
-                # The denoiser is treated as a black box in this branch.
+                # The denoiser is treated as a black box.
                 x0 = denoise_net(
                     x_noisy=x_work + xt_shift,
                     t_hat_noise_level=t_hat,
@@ -452,11 +439,9 @@ class TFGEngine:
                     s_trunk=s_trunk,
                     z_trunk=z_trunk,
                     pair_z=pair_z,
-                    pair_z_spec=pair_z_spec,
                     p_lm=p_lm,
                     c_l=c_l,
                     chunk_size=chunk_size,
-                    inplace_safe=inplace_safe,
                     enable_efficient_fusion=enable_efficient_fusion,
                 )
 
@@ -465,6 +450,9 @@ class TFGEngine:
             x0_ref = x0_ref + self._project(
                 x0_ref, input_feature_dict, t=t, step_i=step_i
             )
+            # rigid-body guidance of the clean estimate (a no-op unless scheduled)
+            if self.rigid is not None:
+                x0_ref = self.rigid.early(x0_ref, step_i)
 
             # 4) refinement directly on x0
             for inner in range(self.cfg.inner_steps):

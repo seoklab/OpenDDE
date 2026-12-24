@@ -1,41 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 import json
 import logging
 import os
 import random
 import time
 import traceback
-from collections.abc import Mapping, Sized
-from contextlib import nullcontext
-from os.path import exists as opexists
+from collections.abc import Collection, Mapping
+from contextlib import contextmanager, nullcontext
 from os.path import join as opjoin
-from typing import Any, cast
+from typing import Any
 
 import torch
-import torch.distributed as dist
 
-from opendde.config.config import parse_sys_args
+from opendde.config.common.parser import parse_sys_args
 from opendde.config.inference import (
+    apply_runtime_compatibility,
     build_inference_config,
-    update_gpu_compatible_configs,
 )
 from opendde.config.schema import OpenDDEConfig
-from opendde.data.inference.infer_dataloader import get_inference_dataloader
-from opendde.distributed.foldcp.config import FoldCPConfig
-from opendde.distributed.foldcp.metrics import (
-    FoldCPBenchmarkRecorder,
-    infer_n_token,
-    measure_foldcp_stage,
+from opendde.data.inference.featurizer import InferenceFeaturizer
+from opendde.data.inference.input_validation import (
+    validate_inference_jobs,
+    validate_inference_seed,
 )
 from opendde.model.opendde import OpenDDE
+from opendde.model.triangular.layers import skip_weight_init
+from opendde.utils.checkpoint import load_checkpoint_file, select_model_state
 from opendde.utils.distributed import DIST_WRAPPER
 from opendde.utils.download import (
     download_inference_cache,
     resolve_checkpoint_path,
 )
+from opendde.utils.environment import select_torch_device
 from opendde.utils.logging_config import init_logging
 from opendde.utils.seed import seed_everything
 from opendde.utils.torch_utils import (
-    cleanup_cuda_memory,
+    cleanup_device_memory,
     disable_cudnn_benchmark,
     to_device,
 )
@@ -44,212 +45,29 @@ from runner.dumper import DataDumper
 logger = logging.getLogger(__name__)
 
 
-class InferenceRunner(object):
+def inference_model_state(
+    checkpoint: Mapping[str, Any], keep: Collection[str] = ()
+) -> dict[str, torch.Tensor]:
+    """The weights inference runs with.
+
+    A training checkpoint contributes its EMA weights without the
+    training-only conditioning modules, except those named in ``keep`` (the ones
+    the model builds); a released checkpoint holds one weight set. DDP
+    ``module.`` prefixes are removed.
     """
-    Runner class for AlphaFold3 model inference.
-    Handles environment setup, model initialization, and running predictions.
-
-    Args:
-        configs (Any): Configuration object for inference.
-    """
-
-    def __init__(self, configs: Any) -> None:
-        self.configs = configs
-        self.foldcp_config = FoldCPConfig.from_config(configs)
-        self.foldcp_recorder = FoldCPBenchmarkRecorder(
-            self.foldcp_config.metrics_jsonl,
-            rank=DIST_WRAPPER.rank,
-        )
-        self.init_env()
-        self.init_basics()
-        self.init_model()
-        self.load_checkpoint()
-        self.init_dumper(
-            need_atom_confidence=configs.need_atom_confidence,
-            sorted_by_ranking_score=configs.sorted_by_ranking_score,
-        )
-
-    def init_env(self) -> None:
-        """
-        Initialize the execution environment, including CUDA and distributed setup.
-        """
-        self.print(
-            f"Distributed environment: world size: {DIST_WRAPPER.world_size}, "
-            f"global rank: {DIST_WRAPPER.rank}, local rank: {DIST_WRAPPER.local_rank}"
-        )
-        self.use_cuda = torch.cuda.device_count() > 0
-        if self.use_cuda:
-            self.device = torch.device(f"cuda:{DIST_WRAPPER.local_rank}")
-            os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-            all_gpu_ids = ",".join(str(x) for x in range(torch.cuda.device_count()))
-            devices = os.getenv("CUDA_VISIBLE_DEVICES", all_gpu_ids)
-            logging.info(
-                f"LOCAL_RANK: {DIST_WRAPPER.local_rank} - CUDA_VISIBLE_DEVICES: [{devices}]"
-            )
-            torch.cuda.set_device(self.device)
-        else:
-            self.device = torch.device("cpu")
-
-        if DIST_WRAPPER.world_size > 1:
-            dist.init_process_group(backend="nccl")
-
-        use_fastlayernorm = os.getenv("LAYERNORM_TYPE", "torch")
-        if use_fastlayernorm == "fast_layernorm":
-            logging.info(
-                "Kernels will be compiled when fast_layernorm is first called."
-            )
-
-        logging.info("Finished environment initialization.")
-
-    def init_basics(self) -> None:
-        """
-        Initialize basic directory structures for dumping results and errors.
-        """
-        self.dump_dir = self.configs.dump_dir
-        self.error_dir = opjoin(self.dump_dir, "ERR")
-        os.makedirs(self.dump_dir, exist_ok=True)
-        os.makedirs(self.error_dir, exist_ok=True)
-
-    def init_model(self) -> None:
-        """
-        Initialize the OpenDDE model and move it to the appropriate device.
-        """
-        self.model = OpenDDE(self.configs).to(self.device)
-
-    def load_checkpoint(self) -> None:
-        """
-        Load model weights from a checkpoint file.
-
-        Raises:
-            FileNotFoundError: If the checkpoint path does not exist.
-        """
-        checkpoint_path = resolve_checkpoint_path(self.configs)
-        if not opexists(checkpoint_path):
-            raise FileNotFoundError(
-                f"Given checkpoint path not exist [{checkpoint_path}]"
-            )
-
-        self.print(
-            f"Loading from {checkpoint_path}, strict: {self.configs.load_strict}"
-        )
-        checkpoint = torch.load(
-            checkpoint_path, map_location=self.device, weights_only=False
-        )
-
-        sample_key = list(checkpoint["model"].keys())[0]
-        self.print(f"Sampled key: {sample_key}")
-        if sample_key.startswith("module."):  # DDP checkpoint has module. prefix
-            checkpoint["model"] = {
-                k[len("module.") :]: v for k, v in checkpoint["model"].items()
-            }
-        self.model.load_state_dict(
-            state_dict=checkpoint["model"],
-            strict=self.configs.load_strict,
-        )
-        self.model.eval()
-        self.print("Finish loading checkpoint.")
-
-        def count_parameters(model: torch.nn.Module) -> float:
-            """Count total parameters in millions."""
-            total_params = sum(p.numel() for p in model.parameters())
-            return total_params / 1e6
-
-        self.print(f"Model parameters: {count_parameters(self.model):.2f}M")
-
-    def init_dumper(
-        self, need_atom_confidence: bool = False, sorted_by_ranking_score: bool = True
-    ) -> None:
-        """
-        Initialize the data dumper for saving predictions.
-
-        Args:
-            need_atom_confidence (bool): Whether to dump atom-level confidence.
-            sorted_by_ranking_score (bool): Whether to sort results by ranking score.
-        """
-        self.dumper = DataDumper(
-            base_dir=self.dump_dir,
-            need_atom_confidence=need_atom_confidence,
-            sorted_by_ranking_score=sorted_by_ranking_score,
-        )
-
-    @torch.no_grad()
-    def predict(self, data: Mapping[str, Mapping[str, Any]]) -> dict[str, torch.Tensor]:
-        """
-        Run model prediction on the provided data.
-
-        Args:
-            data (Mapping[str, Mapping[str, Any]]): Input data dictionary.
-
-        Returns:
-            dict[str, torch.Tensor]: Prediction results.
-        """
-        eval_precision = {
-            "fp32": torch.float32,
-            "bf16": torch.bfloat16,
-            "fp16": torch.float16,
-        }[self.configs.dtype]
-
-        enable_amp = (
-            torch.autocast(device_type="cuda", dtype=eval_precision)
-            if torch.cuda.is_available()
-            else nullcontext()
-        )
-
-        sample_name = "unknown"
-        if isinstance(data, Mapping):
-            sample_name = str(data.get("sample_name", "unknown"))
-        n_token = infer_n_token(data)
-
-        data = to_device(data, self.device)
-        with enable_amp, measure_foldcp_stage(
-            task_id="task0",
-            stage_name="model_forward",
-            foldcp_config=self.foldcp_config,
-            recorder=self.foldcp_recorder,
-            sample_name=sample_name,
-            n_token=n_token,
-        ):
-            prediction, _, _ = self.model(
-                input_feature_dict=data["input_feature_dict"],
-                label_full_dict=None,
-                label_dict=None,
-                mode="inference",
-            )
-
-        return prediction
-
-    def print(self, msg: str) -> None:
-        """
-        Print message only on the master rank (rank 0).
-
-        Args:
-            msg (str): Message to print.
-        """
-        if DIST_WRAPPER.rank == 0:
-            logger.info(msg)
-
-    def update_model_configs(self, new_configs: OpenDDEConfig) -> None:
-        """
-        Update the model's configuration.
-
-        Args:
-            new_configs (OpenDDEConfig): New configuration object.
-        """
-        self.model.configs = new_configs
+    state = select_model_state(checkpoint, weights="ema")
+    state = {key.removeprefix("module."): value for key, value in state.items()}
+    return {
+        key: value
+        for key, value in state.items()
+        if key.split(".", 1)[0] not in OpenDDE.TRAINING_ONLY_MODULES
+        or key.split(".", 1)[0] in keep
+    }
 
 
 def update_inference_configs(configs: OpenDDEConfig, n_token: int) -> OpenDDEConfig:
-    """
-    Adjust inference configurations based on the number of tokens to avoid OOM.
-
-    Args:
-        configs (OpenDDEConfig): Original configurations.
-        n_token (int): Number of tokens in the sample.
-
-    Returns:
-        OpenDDEConfig: Updated configurations.
-    """
-    # Adjust configurations based on sequence length to manage memory usage
+    """Run diffusion and the confidence head without autocast unless the
+    sample is too large to fit in fp32."""
     if n_token > 3840:
         configs.skip_amp.confidence_head = False
         configs.skip_amp.sample_diffusion = False
@@ -259,199 +77,233 @@ def update_inference_configs(configs: OpenDDEConfig, n_token: int) -> OpenDDECon
     else:
         configs.skip_amp.confidence_head = True
         configs.skip_amp.sample_diffusion = True
-
-    if os.getenv("OPENDDE_FORCE_SAMPLE_DIFFUSION_AMP") == "1":
-        configs.skip_amp.sample_diffusion = False
-    if os.getenv("OPENDDE_FORCE_CONFIDENCE_AMP") == "1":
-        configs.skip_amp.confidence_head = False
-
     return configs
 
 
-def infer_predict(runner: InferenceRunner, configs: Any) -> None:
-    """
-    Run the full inference process for the given runner and configurations.
-    Processes all samples in the dataloader for each specified seed.
+def load_inference_jobs(path: str) -> list[dict[str, Any]]:
+    with open(path, "r", encoding="utf-8") as handle:
+        return validate_inference_jobs(json.load(handle))
 
-    Args:
-        runner (InferenceRunner): The initialized runner instance.
-        configs (Any): Inference configurations.
-    """
-    # Data loading
-    logger.info(f"Loading data from {configs.input_json_path}")
-    with open(configs.input_json_path, "r", encoding="utf-8") as f:
-        json_data = json.load(f)
 
-    if not isinstance(json_data, list) or len(json_data) == 0:
-        raise ValueError(
-            f"Input JSON must be a non-empty top-level list, got {type(json_data).__name__} "
-            f"from {configs.input_json_path}"
+def job_seeds(job: Mapping[str, Any], cli_seeds: list[int] | None) -> list[int]:
+    """The command-line seeds, else the job's modelSeeds, else one random seed."""
+    configured = cli_seeds or job.get("modelSeeds") or []
+    seeds = [
+        validate_inference_seed(seed, location=f"seed for job {job['name']!r}")
+        for seed in configured
+    ]
+    return list(dict.fromkeys(seeds)) or [random.randint(1, 65536)]
+
+
+class InferenceRunner:
+    """Loads the model once and predicts inference jobs with it."""
+
+    def __init__(self, configs: OpenDDEConfig) -> None:
+        self.device = select_torch_device(
+            configs.device, local_rank=DIST_WRAPPER.local_rank
+        )
+        if self.device.type == "cuda":
+            torch.cuda.set_device(self.device)
+        self.configs = apply_runtime_compatibility(configs, self.device)
+        logger.info(
+            f"Rank {DIST_WRAPPER.rank}/{DIST_WRAPPER.world_size} "
+            f"inferring on {self.device}"
+        )
+        if self.device.type == "mps":
+            logger.info(
+                "Apple MPS backend selected; dtype=%s, triangle kernels: "
+                "multiplicative=%s, attention=%s.",
+                self.configs.dtype,
+                self.configs.triangle_multiplicative,
+                self.configs.triangle_attention,
+            )
+        download_inference_cache(self.configs)
+        # A strict load overwrites every weight, so skip their random init.
+        with skip_weight_init() if self.configs.load_strict else nullcontext():
+            self.model = OpenDDE(self.configs).to(self.device)
+        self.load_checkpoint()
+        self.featurizer = InferenceFeaturizer(self.configs)
+        self.dumper = DataDumper(
+            base_dir=self.configs.dump_dir,
+            need_atom_confidence=self.configs.need_atom_confidence,
+            sorted_by_ranking_score=self.configs.sorted_by_ranking_score,
+        )
+        self.error_dir = opjoin(self.configs.dump_dir, "ERR")
+
+    def load_checkpoint(self) -> None:
+        checkpoint_path = resolve_checkpoint_path(self.configs)
+        logger.info(f"Loading {checkpoint_path}, strict: {self.configs.load_strict}")
+        built = [m for m in OpenDDE.TRAINING_ONLY_MODULES if hasattr(self.model, m)]
+        self.model.load_state_dict(
+            state_dict=inference_model_state(
+                load_checkpoint_file(checkpoint_path), keep=built
+            ),
+            strict=self.configs.load_strict,
+        )
+        self.model.eval()
+        n_params = sum(p.numel() for p in self.model.parameters())
+        logger.info(f"Model parameters: {n_params / 1e6:.2f}M")
+
+    @torch.no_grad()
+    def predict(self, data: Mapping[str, Any]) -> dict[str, torch.Tensor]:
+        update_inference_configs(self.configs, data["N_token"])
+        autocast = (
+            torch.autocast(device_type=self.device.type, dtype=torch.bfloat16)
+            if self.device.type in {"cuda", "mps"} and self.configs.dtype == "bf16"
+            else nullcontext()
+        )
+        with autocast:
+            prediction, _, _ = self.model(
+                input_feature_dict=to_device(data["input_feature_dict"], self.device),
+                label_full_dict=None,
+                label_dict=None,
+                mode="inference",
+            )
+        return prediction
+
+    def predict_job(self, job: Mapping[str, Any], seed: int) -> None:
+        """Featurize, predict and write one job with one seed."""
+        name = job["name"]
+        data, atom_array = self.featurizer.featurize(job)
+        data["input_feature_dict"]["inference_seed"] = torch.tensor(
+            seed, dtype=torch.long
+        )
+        logger.info(
+            f"{name} [seed:{seed}]: N_asym {data['N_asym']}, N_token "
+            f"{data['N_token']}, N_atom {data['N_atom']}, N_msa {data['N_msa']}"
+        )
+        self.dumper.dump(
+            group_name="",
+            pdb_id=name,
+            seed=seed,
+            pred_dict=self.predict(data),
+            atom_array=atom_array,
+            entity_poly_type={
+                k: v for k, v in data["entity_poly_type"].items() if v != "non-polymer"
+            },
         )
 
-    # Seed precedence: command line (configs.seeds) > JSON modelSeeds > random.
-    cli_seeds = configs.seeds
-    json_seeds = json_data[0].get("modelSeeds")
-    if cli_seeds:
-        seeds = [int(i) for i in cli_seeds]
-        logger.info(f"Using seeds from command line: {seeds}")
-    elif json_seeds:
-        seeds = [int(i) for i in json_seeds]
-        logger.info(f"Using modelSeeds from JSON: {seeds}")
-    else:
-        seeds = [random.randint(1, 65536)]
-        logger.info(f"No seeds provided; sampled random seed: {seeds}")
+    def run_jobs(self, jobs: list[dict[str, Any]]) -> None:
+        """Predict every job with each of its seeds.
 
+        A failure is written to ERR/<name>.txt and the remaining jobs still
+        run; the call raises once all jobs are done if any failed.
+        """
+        cli_seeds = list(self.configs.seeds) if self.configs.seeds else None
+        failures = []
+        with disable_cudnn_benchmark(self.device):
+            for job in jobs:
+                name = job["name"]
+                error_path = opjoin(self.error_dir, f"{name}.txt")
+                if os.path.exists(error_path):  # from an earlier run
+                    os.remove(error_path)
+                for seed in job_seeds(job, cli_seeds):
+                    # Seed before featurization so a result depends only on
+                    # its job and seed, not on which jobs ran before it.
+                    seed_everything(seed=seed, deterministic=self.configs.deterministic)
+                    start = time.time()
+                    try:
+                        self.predict_job(job, seed)
+                    except Exception as exc:
+                        message = (
+                            f"{name} [seed:{seed}] failed: {exc}\n"
+                            f"{traceback.format_exc()}"
+                        )
+                        logger.error(message)
+                        os.makedirs(self.error_dir, exist_ok=True)
+                        with open(error_path, "a", encoding="utf-8") as handle:
+                            handle.write(message)
+                        failures.append(message)
+                    else:
+                        logger.info(
+                            f"{name} [seed:{seed}] written to {self.configs.dump_dir} "
+                            f"in {time.time() - start:.2f}s"
+                        )
+                    cleanup_device_memory(self.device)
+        if failures:
+            raise RuntimeError(
+                f"{len(failures)} inference sample(s) failed. "
+                f"First error:\n{failures[0]}"
+            )
+
+
+@contextmanager
+def opendde_kernel_inference_context(configs: OpenDDEConfig):
+    """Enter the optional ``opendde_kernel`` inference context when installed.
+
+    Must be entered before job sharding and ``InferenceRunner`` construction so
+    single-GPU and multi-GPU context-parallel (``torchrun``) hooks and
+    ``DIST_WRAPPER`` coordinates are configured consistently.
+
+    Only a missing optional ``opendde_kernel`` package is treated as a no-op
+    (unless ``OPENDDE_KERNEL=1`` explicitly requires it); all runtime failures
+    from an installed ``opendde_kernel`` propagate unchanged.
+    """
+    switch = os.environ.get("OPENDDE_KERNEL", "auto").strip().lower()
     try:
-        dataloader = get_inference_dataloader(configs=configs)
-    except Exception as e:
-        error_message = (
-            f"Dataloader initialization failed: {e}\n{traceback.format_exc()}"
-        )
-        logger.error(error_message)
-        with open(opjoin(runner.error_dir, "error.txt"), "a", encoding="utf-8") as f:
-            f.write(error_message)
+        import opendde_kernel
+    except ModuleNotFoundError as exc:
+        if exc.name != "opendde_kernel":
+            raise
+        if switch == "1":
+            raise RuntimeError(
+                "OPENDDE_KERNEL=1 was requested, but 'opendde-kernel' is not installed."
+            ) from exc
+        yield
         return
 
-    num_data = len(cast(Sized, dataloader.dataset))
-    t0_start = time.time()
-    with disable_cudnn_benchmark():
-        for seed in seeds:
-            seed_everything(seed=seed, deterministic=configs.deterministic)
-            cleanup_cuda_memory()
-            t1_start = time.time()
-            for batch in dataloader:
-                sample_name = "unknown"
-                data = None
-                atom_array = None
-                prediction = None
-                try:
-                    t2_start = time.time()
-                    data, atom_array, data_error_message = batch[0]
-                    sample_name = data["sample_name"]
-
-                    if len(data_error_message) > 0:
-                        logger.error(
-                            f"Data error for {sample_name}: {data_error_message}"
-                        )
-                        with open(
-                            opjoin(runner.error_dir, f"{sample_name}.txt"),
-                            "a",
-                            encoding="utf-8",
-                        ) as f:
-                            f.write(data_error_message)
-                        continue
-
-                    logger.info(
-                        f"[Rank {DIST_WRAPPER.rank} ({data['sample_index'] + 1}/{num_data})] "
-                        f"{sample_name} [seed:{seed}]: "
-                        f"N_asym {data['N_asym'].item()}, N_token {data['N_token'].item()}, "
-                        f"N_atom {data['N_atom'].item()}, N_msa {data['N_msa'].item()}"
-                    )
-                    new_configs = update_inference_configs(
-                        configs, data["N_token"].item()
-                    )
-                    data["input_feature_dict"]["inference_seed"] = torch.tensor(
-                        int(seed),
-                        dtype=torch.long,
-                    )
-                    runner.update_model_configs(new_configs)
-                    prediction = runner.predict(data)
-                    if not (runner.foldcp_config.enabled and DIST_WRAPPER.rank != 0):
-                        runner.dumper.dump(
-                            group_name="",
-                            pdb_id=sample_name,
-                            seed=seed,
-                            pred_dict=prediction,
-                            atom_array=atom_array,
-                            entity_poly_type={
-                                k: v
-                                for k, v in data["entity_poly_type"].items()
-                                if v != "non-polymer"
-                            },
-                        )
-                    t2_end = time.time()
-                    logger.info(
-                        f"[Rank {DIST_WRAPPER.rank}] {sample_name} [seed:{seed}] succeeded. "
-                        f"Model forward time: {t2_end - t2_start:.2f}s. "
-                        f"Results saved to {configs.dump_dir}"
-                    )
-                except Exception as e:
-                    error_message = (
-                        f"[Rank {DIST_WRAPPER.rank}] {sample_name} failed: {e}\n"
-                        f"{traceback.format_exc()}"
-                    )
-                    logger.error(error_message)
-                    with open(
-                        opjoin(runner.error_dir, f"{sample_name}.txt"),
-                        "a",
-                        encoding="utf-8",
-                    ) as f:
-                        f.write(error_message)
-                finally:
-                    del data, atom_array, prediction
-                    cleanup_cuda_memory(collect_garbage=False)
-            cleanup_cuda_memory()
-            t1_end = time.time()
-            logger.info(
-                f"[Rank {DIST_WRAPPER.rank}] Seed {seed} completed in {t1_end - t1_start:.2f}s."
+    context_factory = getattr(opendde_kernel, "opendde_inference_context", None)
+    if context_factory is None:
+        if switch == "1":
+            raise RuntimeError(
+                "OPENDDE_KERNEL=1 was requested, but the installed opendde_kernel "
+                "package does not expose opendde_inference_context()."
             )
-    # Remove the error directory if it's empty
-    if opexists(runner.error_dir):
-        try:
-            if not os.listdir(runner.error_dir):
-                os.rmdir(runner.error_dir)
-        except Exception:
-            pass
+        logger.warning(
+            "Installed opendde_kernel lacks opendde_inference_context(); "
+            "continuing with standard OpenDDE inference."
+        )
+        yield
+        return
 
-    t0_end = time.time()
-    logger.info(
-        f"[Rank {DIST_WRAPPER.rank}] Job completed in {t0_end - t0_start:.2f}s."
-    )
+    if switch != "0" and getattr(configs, "model_name", None) == "opendde_v1":
+        if switch == "1":
+            raise RuntimeError(
+                "OPENDDE_KERNEL=1 requires an opendde_v2 model; "
+                "opendde_v1 checkpoints are incompatible with OpenDDE-Kernel."
+            )
+        logger.debug(
+            "Skipping OpenDDE-Kernel auto-activation for model_name=%r.",
+            configs.model_name,
+        )
+        yield
+        return
+
+    with context_factory(configs):
+        yield
 
 
-def main(configs: Any) -> None:
-    """
-    Inference entry point.
-
-    Args:
-        configs (Any): Inference configurations.
-    """
-    runner = InferenceRunner(configs)
-    infer_predict(runner, configs)
+def main(configs: OpenDDEConfig) -> None:
+    """Predict this rank's share of the jobs in ``configs.input_json_path``."""
+    with opendde_kernel_inference_context(configs):
+        jobs = load_inference_jobs(configs.input_json_path)
+        InferenceRunner(configs).run_jobs(
+            jobs[DIST_WRAPPER.rank :: DIST_WRAPPER.world_size]
+        )
 
 
 def run() -> None:
-    """
-    Initialize and execute the inference pipeline.
-    """
     init_logging()
-
     try:
         arg_str = parse_sys_args()
     except ValueError as exc:
         raise SystemExit(f"error: {exc}") from None
-    configs = build_inference_config(
-        arg_str=arg_str,
-        fill_required_with_null=True,
-    )
-    model_name = configs.model_name
+    configs = build_inference_config(arg_str=arg_str, fill_required_with_null=True)
     logger.info(
-        f"Using params for model {model_name}: "
-        f"cycle={configs.model.N_cycle}, step={configs.sample_diffusion.N_step}"
+        f"Inference by OpenDDE: model_name: {configs.model_name}, dtype: "
+        f"{configs.dtype}, cycle={configs.model.N_cycle}, "
+        f"step={configs.sample_diffusion.N_step}"
     )
-    logger.info(
-        f"Inference by OpenDDE: model_name: {model_name}, dtype: {configs.dtype}"
-    )
-    configs = update_gpu_compatible_configs(configs)
-    logger.info(
-        f"Triangle kernels: multiplicative={configs.triangle_multiplicative}, "
-        f"attention={configs.triangle_attention}"
-    )
-    logger.info(
-        f"Optimization: shared_vars_cache={configs.enable_diffusion_shared_vars_cache}, "
-        f"efficient_fusion={configs.enable_efficient_fusion}, tf32={configs.enable_tf32}"
-    )
-    download_inference_cache(configs)
     main(configs)
 
 

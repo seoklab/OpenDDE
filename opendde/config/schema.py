@@ -1,6 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 """Typed schema for the OpenDDE inference configuration.
 
-The merge/CLI engine in :mod:`opendde.config.config` still produces a fully
+The merge/CLI engine in :mod:`opendde.config.common.parser` still produces a fully
 resolved plain dict (``GlobalConfigValue`` cross-references are already
 substituted at merge time).  :class:`OpenDDEConfig` is a typed view over that
 resolved tree: it gives static types to the ~170 consumption sites
@@ -10,11 +12,19 @@ resolved tree: it gives static types to the ~170 consumption sites
 ``to_dict``) so those sites keep working unchanged.
 """
 
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict
-from typing_extensions import Literal
 
+InferenceDtype = Literal["bf16", "fp32"]
+INFERENCE_DTYPE_CHOICES: tuple[InferenceDtype, ...] = ("bf16", "fp32")
+InferenceDevice = Literal["auto", "cpu", "cuda", "mps"]
+INFERENCE_DEVICE_CHOICES: tuple[InferenceDevice, ...] = (
+    "auto",
+    "cpu",
+    "cuda",
+    "mps",
+)
 TriangleKernel = Literal["auto", "cuequivariance", "torch"]
 
 
@@ -283,7 +293,6 @@ class DistogramHeadConfig(BaseConfig):
 
 
 class ModelConfig(BaseConfig):
-    N_model_seed: int
     N_cycle: int
     input_embedder: InputEmbedderConfig
     relative_position_encoding: RelativePositionEncodingConfig
@@ -307,6 +316,7 @@ class OpenDDEConfig(BaseConfig):
     # global model dims
     c_s: int
     c_z: int
+    constraint_embedder: bool
     c_s_inputs: int
     c_atom: int
     c_atompair: int
@@ -322,7 +332,8 @@ class OpenDDEConfig(BaseConfig):
     enable_diffusion_shared_vars_cache: bool
     enable_efficient_fusion: bool
     enable_tf32: bool
-    dtype: Literal["bf16", "fp32"]
+    dtype: InferenceDtype
+    device: InferenceDevice = "auto"
     skip_amp: SkipAmpConfig
     infer_setting: InferSettingConfig
     inference_noise_scheduler: NoiseSchedulerConfig
@@ -344,8 +355,3 @@ class OpenDDEConfig(BaseConfig):
     msa_pair_as_unpair: bool
     use_template: bool
     use_rna_msa: bool
-    foldcp_mode: Literal["single", "distributed"]
-    foldcp_size_dp: int
-    foldcp_size_cp: int
-    foldcp_devices: str
-    foldcp_metrics_jsonl: str

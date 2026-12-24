@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 import dataclasses
 from os.path import exists as opexists
 from os.path import join as opjoin
@@ -20,6 +22,7 @@ from opendde.data.msa.msa_utils import (
     MSAPairingEngine,
     MutableFeatureDict,
     RawMsa,
+    ensure_ends_with_newline,
     map_to_standard,
 )
 from opendde.utils.logger import get_logger
@@ -270,26 +273,6 @@ class MSAFeat:
         }
 
 
-def ensure_ends_with_newline(s: Optional[str]) -> Optional[str]:
-    """
-    Ensure the given string ends with a newline character.
-
-    If the string is non-empty and does not already end with '\\n',
-    append '\\n'. Empty strings are returned unchanged.
-
-    Args:
-        s (str): Input string.
-
-    Returns:
-        str: The input string guaranteed to end with '\\n' when non-empty.
-    """
-    if not s:
-        return s
-    if not s.endswith("\n"):
-        s += "\n"
-    return s
-
-
 class InferenceMSAFeaturizer:
     """Specialized featurizer for inference scenarios, leveraging the unified assembly line."""
 
@@ -365,6 +348,8 @@ class InferenceMSAFeaturizer:
                     LIGAND_CHAIN_TYPES,
                     "X" * (atom_array.asym_id_int == curr_aid).sum(),
                 )
+            elif "ion" in info:
+                count, ctype = info["ion"]["count"], LIGAND_CHAIN_TYPES
 
             p_a3m = ensure_ends_with_newline(p_a3m)
             u_a3m = ensure_ends_with_newline(u_a3m)
@@ -376,10 +361,16 @@ class InferenceMSAFeaturizer:
 
             for c_idx in range(count):
                 aid = curr_aid + c_idx
+                chain_seq = seq
+                if "ion" in info:
+                    chain_seq = "X" * np.count_nonzero(
+                        (atom_array.asym_id_int == aid)
+                        & atom_array.centre_atom_mask.astype(bool)
+                    )
                 meta[aid] = {
                     "entity_id": eid,
                     "chain_id": atom_array.chain_id[atom_array.asym_id_int == aid][0],
-                    "sequence": seq,
+                    "sequence": chain_seq,
                     "paired_msa": p_a3m or "",
                     "unpaired_msa": u_a3m or "",
                     "chain_entity_type": ctype,

@@ -7,9 +7,7 @@ Test suite for installation and dependency compatibility issues.
 
 import importlib.util
 import sys
-import tomllib
 import unittest
-from pathlib import Path
 
 
 class TestInstallation(unittest.TestCase):
@@ -63,38 +61,6 @@ class TestInstallation(unittest.TestCase):
                 print("Note: CUDA not available, will use CPU")
         except ImportError:
             self.skipTest("PyTorch not installed")
-
-    def test_cpu_and_gpu_install_extras_are_declared(self):
-        """Verify release install extras are exposed in package metadata."""
-        pyproject = tomllib.loads(Path("pyproject.toml").read_text())
-        optional_dependencies = pyproject["project"]["optional-dependencies"]
-        runtime_dependencies = pyproject["project"]["dependencies"]
-
-        self.assertIn("cpu", optional_dependencies)
-        self.assertIn("gpu", optional_dependencies)
-        self.assertTrue(
-            any("cuequivariance-torch" in dep for dep in optional_dependencies["gpu"])
-        )
-        self.assertTrue(
-            any(
-                "cuequivariance-ops-torch-cu12" in dep
-                for dep in optional_dependencies["gpu"]
-            )
-        )
-        self.assertFalse(any("cuequivariance" in dep for dep in runtime_dependencies))
-        self.assertFalse(any("icecream" in dep for dep in runtime_dependencies))
-        self.assertFalse(any("ipdb" in dep for dep in runtime_dependencies))
-
-    def test_doctor_command_is_registered(self):
-        """The public CLI should expose environment diagnostics."""
-        from click.testing import CliRunner
-        from runner.batch_inference import opendde_cli
-
-        result = CliRunner().invoke(opendde_cli, ["doctor"])
-
-        self.assertEqual(result.exit_code, 0, result.output)
-        self.assertIn("OpenDDE environment", result.output)
-        self.assertIn("pip install 'opendde[gpu]'", result.output)
 
 
 if __name__ == "__main__":

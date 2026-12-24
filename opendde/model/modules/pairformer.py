@@ -1,39 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 # pylint: disable=C0114
-import os
 from functools import partial
 from typing import Any, Optional, Union
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
 from opendde.data.constants import STD_RESIDUES_WITH_GAP
-from opendde.distributed.foldcp.config import FoldCPConfig
-from opendde.distributed.foldcp.mesh import FoldCPProcessMesh
-from opendde.distributed.foldcp.launch import (
-    foldcp_linear_with_source_launch_shape,
-    foldcp_pair_row_slab_linear_with_source_launch_policy,
-)
-from opendde.distributed.foldcp.msa_pair_weighted import (
-    collect_msa_pair_row_slab,
-    gather_msa_rows_from_cp,
-    serial_msa_pair_weighted_average,
-)
-from opendde.distributed.foldcp.opm import (
-    shard_msa_tensor_for_opm,
-)
-from opendde.distributed.foldcp.pair_sharding import (
-    FoldCPPairShardSpec,
-    gather_pair_tensor,
-    make_pair_shard_spec,
-    shard_pair_tensor,
-)
-from opendde.distributed.foldcp.real_pairformer import (
-    distributed_pairformer_block_pair_update,
-    distributed_pairformer_stack_pair_update,
-    distributed_pairformer_stack_single_bridge_update,
-)
+from opendde.model.modules.fused_ops import dropout_add_rowwise
 from opendde.model.modules.primitives import LinearNoBias, Transition
 from opendde.model.modules.transformer import AttentionPairBias
 from opendde.model.msa_sampling import subsample_msa_feature_dict_valid_first
@@ -49,7 +25,8 @@ from opendde.model.triangular.triangular import (
 from opendde.model.utils import (
     checkpoint_blocks,
     expand_at_dim,
-    is_fp16_enabled,
+    get_checkpoint_fn,
+    pad_at_dim,
 )
 
 
@@ -81,6 +58,7 @@ class PairformerBlock(nn.Module):
         c_hidden_pair_att: int = 32,
         no_heads_pair: int = 4,
         num_intermediate_factor: int = 4,
+        dropout: float = 0.25,
         hidden_scale_up: bool = False,
     ) -> None:
         super(PairformerBlock, self).__init__()
@@ -102,6 +80,7 @@ class PairformerBlock(nn.Module):
             c_hidden=c_hidden_pair_att,
             no_heads=no_heads_pair,
         )
+        self.p_drop = dropout
         self.pair_transition = Transition(c_in=c_z, n=num_intermediate_factor)
         self.c_s = c_s
         if self.c_s > 0:
@@ -110,47 +89,6 @@ class PairformerBlock(nn.Module):
             )
             self.single_transition = Transition(c_in=c_s, n=4)
 
-    def _maybe_forward_foldcp_pair_only(
-        self,
-        s: Optional[torch.Tensor],
-        z: torch.Tensor,
-        pair_mask: Optional[torch.Tensor],
-        chunk_size: Optional[int] = None,
-    ) -> Optional[tuple[Optional[torch.Tensor], torch.Tensor]]:
-        """Run a single c_s=0 PairformerBlock through the Fold-CP pair path."""
-
-        if os.environ.get("OPENDDE_FOLDCP_MODE", "single") != "distributed":
-            return None
-        if self.c_s != 0 or s is not None:
-            return None
-        if not dist.is_available() or not dist.is_initialized():
-            return None
-
-        foldcp = FoldCPConfig.from_runtime_args(
-            mode="distributed",
-            size_dp=int(os.environ.get("OPENDDE_FOLDCP_SIZE_DP", "1")),
-            size_cp=int(os.environ.get("OPENDDE_FOLDCP_SIZE_CP", "4")),
-            devices=os.environ.get("OPENDDE_FOLDCP_DEVICES", ""),
-            metrics_jsonl=os.environ.get("OPENDDE_FOLDCP_METRICS_JSONL", ""),
-        )
-        mesh = FoldCPProcessMesh.create(foldcp)
-        z_local, z_spec = shard_pair_tensor(z, mesh, pair_dims=(-3, -2))
-        del z
-        if pair_mask is None:
-            mask_local = None
-        else:
-            mask_local, _ = shard_pair_tensor(pair_mask, mesh, pair_dims=(-2, -1))
-        z_local = distributed_pairformer_block_pair_update(
-            self,
-            z_local,
-            mesh,
-            mask_local,
-            z_spec,
-            chunk_size,
-        )
-        z = gather_pair_tensor(z_local, z_spec, mesh.group_2d)
-        return s, z
-
     def forward(
         self,
         s: Optional[torch.Tensor],
@@ -158,7 +96,6 @@ class PairformerBlock(nn.Module):
         pair_mask: torch.Tensor,
         triangle_multiplicative: str = "torch",
         triangle_attention: str = "torch",
-        inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
         extra_attn_bias: Optional[torch.Tensor] = None,
     ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
@@ -178,7 +115,6 @@ class PairformerBlock(nn.Module):
             triangle_attention: Triangle attention implementation type.
                 - "torch" (default): PyTorch native implementation
                 - "cuequivariance": cuEquivariance implementation
-            inplace_safe (bool): Whether it is safe to use inplace operations. Defaults to False.
             chunk_size (Optional[int]): Chunk size for memory-efficient operations. Defaults to None.
 
         Returns:
@@ -186,79 +122,40 @@ class PairformerBlock(nn.Module):
                 [..., N_token, c_s] | None
                 [..., N_token, N_token, c_z]
         """
-        foldcp_result = self._maybe_forward_foldcp_pair_only(s, z, pair_mask, chunk_size)
-        if foldcp_result is not None:
-            return foldcp_result
+        tmu_update = self.tri_mul_out(
+            z,
+            mask=pair_mask,
+            triangle_multiplicative=triangle_multiplicative,
+        )
+        z = dropout_add_rowwise(z, tmu_update, self.p_drop, self.training)
+        del tmu_update
+        tmu_update = self.tri_mul_in(
+            z,
+            mask=pair_mask,
+            triangle_multiplicative=triangle_multiplicative,
+        )
+        z = dropout_add_rowwise(z, tmu_update, self.p_drop, self.training)
+        del tmu_update
+        tri_att_update = self.tri_att_start(
+            z,
+            mask=pair_mask,
+            triangle_attention=triangle_attention,
+            chunk_size=chunk_size,
+        )
+        z = dropout_add_rowwise(z, tri_att_update, self.p_drop, self.training)
+        del tri_att_update
+        z = z.transpose(-2, -3).contiguous()
+        tri_att_update = self.tri_att_end(
+            z,
+            mask=pair_mask.transpose(-1, -2) if pair_mask is not None else None,
+            triangle_attention=triangle_attention,
+            chunk_size=chunk_size,
+        )
+        z = dropout_add_rowwise(z, tri_att_update, self.p_drop, self.training)
+        del tri_att_update
+        z = z.transpose(-2, -3).contiguous()
 
-        if inplace_safe:
-            z = self.tri_mul_out(
-                z,
-                mask=pair_mask,
-                inplace_safe=inplace_safe,
-                _add_with_inplace=True,
-                triangle_multiplicative=triangle_multiplicative,
-            )
-            z = self.tri_mul_in(
-                z,
-                mask=pair_mask,
-                inplace_safe=inplace_safe,
-                _add_with_inplace=True,
-                triangle_multiplicative=triangle_multiplicative,
-            )
-            z += self.tri_att_start(
-                z,
-                mask=pair_mask,
-                triangle_attention=triangle_attention,
-                inplace_safe=inplace_safe,
-                chunk_size=chunk_size,
-            )
-            z = z.transpose(-2, -3).contiguous()
-            z += self.tri_att_end(
-                z,
-                mask=pair_mask.transpose(-1, -2) if pair_mask is not None else None,
-                triangle_attention=triangle_attention,
-                inplace_safe=inplace_safe,
-                chunk_size=chunk_size,
-            )
-            z = z.transpose(-2, -3).contiguous()
-            z += self.pair_transition(z)
-        else:
-            tmu_update = self.tri_mul_out(
-                z,
-                mask=pair_mask,
-                inplace_safe=inplace_safe,
-                _add_with_inplace=False,
-                triangle_multiplicative=triangle_multiplicative,
-            )
-            z = z + tmu_update
-            del tmu_update
-            tmu_update = self.tri_mul_in(
-                z,
-                mask=pair_mask,
-                inplace_safe=inplace_safe,
-                _add_with_inplace=False,
-                triangle_multiplicative=triangle_multiplicative,
-            )
-            z = z + tmu_update
-            del tmu_update
-            z = z + self.tri_att_start(
-                z,
-                mask=pair_mask,
-                triangle_attention=triangle_attention,
-                inplace_safe=inplace_safe,
-                chunk_size=chunk_size,
-            )
-            z = z.transpose(-2, -3).contiguous()
-            z = z + self.tri_att_end(
-                z,
-                mask=pair_mask.transpose(-1, -2) if pair_mask is not None else None,
-                triangle_attention=triangle_attention,
-                inplace_safe=inplace_safe,
-                chunk_size=chunk_size,
-            )
-            z = z.transpose(-2, -3).contiguous()
-
-            z = z + self.pair_transition(z)
+        z = z + self.pair_transition(z)
         if self.c_s > 0:
             s = s + self.attention_pair_bias(
                 a=s,
@@ -291,6 +188,7 @@ class PairformerStack(nn.Module):
         c_z: int = 128,
         c_s: int = 384,
         num_intermediate_factor: int = 4,
+        dropout: float = 0.25,
         blocks_per_ckpt: Optional[int] = None,
         hidden_scale_up: bool = False,
     ) -> None:
@@ -306,83 +204,30 @@ class PairformerStack(nn.Module):
                 c_z=c_z,
                 c_s=c_s,
                 num_intermediate_factor=num_intermediate_factor,
+                dropout=dropout,
                 hidden_scale_up=hidden_scale_up,
             )
             self.blocks.append(block)
-
-    def _maybe_forward_foldcp_pair_only(
-        self,
-        s: Optional[torch.Tensor],
-        z: torch.Tensor,
-        pair_mask: Optional[torch.Tensor],
-        extra_attn_bias: Optional[torch.Tensor],
-        chunk_size: Optional[int] = None,
-    ) -> Optional[tuple[Optional[torch.Tensor], torch.Tensor]]:
-        if os.environ.get("OPENDDE_FOLDCP_MODE", "single") != "distributed":
-            return None
-        if not dist.is_available() or not dist.is_initialized():
-            return None
-
-        foldcp = FoldCPConfig.from_runtime_args(
-            mode="distributed",
-            size_dp=int(os.environ.get("OPENDDE_FOLDCP_SIZE_DP", "1")),
-            size_cp=int(os.environ.get("OPENDDE_FOLDCP_SIZE_CP", "4")),
-            devices=os.environ.get("OPENDDE_FOLDCP_DEVICES", ""),
-            metrics_jsonl=os.environ.get("OPENDDE_FOLDCP_METRICS_JSONL", ""),
-        )
-        mesh = FoldCPProcessMesh.create(foldcp)
-        if self.blocks and getattr(self.blocks[0], "c_s", 0) != 0:
-            if s is None:
-                return None
-            return distributed_pairformer_stack_single_bridge_update(
-                self,
-                s,
-                z,
-                mesh,
-                pair_mask,
-                extra_attn_bias=extra_attn_bias,
-                chunk_size=chunk_size,
-            )
-        if s is not None:
-            return None
-        z_local, z_spec = shard_pair_tensor(z, mesh, pair_dims=(-3, -2))
-        if pair_mask is None:
-            mask_local = None
-        else:
-            mask_local, _ = shard_pair_tensor(pair_mask, mesh, pair_dims=(-2, -1))
-        z_local = distributed_pairformer_stack_pair_update(
-            self,
-            z_local,
-            mesh,
-            mask_local,
-            z_spec,
-            chunk_size,
-        )
-        z = gather_pair_tensor(z_local, z_spec, mesh.group_2d)
-        return s, z
 
     def _prep_blocks(
         self,
         pair_mask: Optional[torch.Tensor],
         triangle_multiplicative: str = "torch",
         triangle_attention: str = "torch",
-        inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
         extra_attn_bias: Optional[torch.Tensor] = None,
     ):
-        blocks = [
+        return [
             partial(
                 b,
                 pair_mask=pair_mask,
                 triangle_multiplicative=triangle_multiplicative,
                 triangle_attention=triangle_attention,
-                inplace_safe=inplace_safe,
                 chunk_size=chunk_size,
                 extra_attn_bias=extra_attn_bias,
             )
             for b in self.blocks
         ]
-        return blocks
 
     def forward(
         self,
@@ -391,7 +236,6 @@ class PairformerStack(nn.Module):
         pair_mask: torch.Tensor,
         triangle_multiplicative: str = "torch",
         triangle_attention: str = "torch",
-        inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
         extra_attn_bias: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -409,7 +253,6 @@ class PairformerStack(nn.Module):
             triangle_attention: Triangle attention implementation type.
                 - "torch" (default): PyTorch native implementation
                 - "cuequivariance": cuEquivariance implementation
-            inplace_safe (bool): Whether it is safe to use inplace operations. Defaults to False.
             chunk_size (Optional[int]): Chunk size for memory-efficient operations. Defaults to None.
 
         Returns:
@@ -417,22 +260,10 @@ class PairformerStack(nn.Module):
                 [..., N_token, c_s]
                 [..., N_token, N_token, c_z]
         """
-        foldcp_result = self._maybe_forward_foldcp_pair_only(
-            s,
-            z,
-            pair_mask,
-            extra_attn_bias,
-            chunk_size=chunk_size,
-        )
-        if foldcp_result is not None:
-            return foldcp_result
-
-
         blocks = self._prep_blocks(
             pair_mask=pair_mask,
             triangle_multiplicative=triangle_multiplicative,
             triangle_attention=triangle_attention,
-            inplace_safe=inplace_safe,
             chunk_size=chunk_size,
             extra_attn_bias=extra_attn_bias,
         )
@@ -486,76 +317,10 @@ class MSAPairWeightedAveraging(nn.Module):
             initializer="zeros",
         )
 
-    def _linear_no_bias_z_source_launch(
-        self,
-        z: torch.Tensor,
-        *,
-        original_n: int,
-        row_start: int,
-    ) -> torch.Tensor:
-        return foldcp_pair_row_slab_linear_with_source_launch_policy(
-            self.linear_no_bias_z,
-            z,
-            original_n=original_n,
-            row_start=row_start,
-        )
-
-    def _maybe_forward_foldcp(
-        self,
-        m: torch.Tensor,
-        z_local: torch.Tensor,
-        z_pair_spec: FoldCPPairShardSpec,
-        mesh: FoldCPProcessMesh,
-    ) -> Optional[torch.Tensor]:
-        """Run MSA pair weighted averaging with CP-sharded pair logits.
-
-        The serial formula is:
-
-        ``softmax_j(linear_z(layernorm_z(z[i, j]))) @ value[j]``.
-
-        Fold-CP keeps output rows local. It gathers the current row slab over
-        source-token shards before the z projection, preserving the serial
-        LayerNorm/Linear call shape while still producing only local-row MSA
-        updates.
-        """
-
-        if m.ndim != 3 or z_local.ndim != 3:
-            return None
-
-        m_norm = self.layernorm_m(m)
-        v = self.linear_no_bias_mv(m_norm)
-        v = v.reshape(*v.shape[:-1], self.n_heads, self.c)
-        g = torch.sigmoid(self.linear_no_bias_mg(m_norm))
-        g = g.reshape(*g.shape[:-1], self.n_heads, self.c)
-
-        n_token = z_pair_spec.original_shape[z_pair_spec.pair_dims[0]]
-        z_row_slab = collect_msa_pair_row_slab(z_local, mesh, n_token)
-        pair_logits_row_slab = self._linear_no_bias_z_source_launch(
-            self.layernorm_z(z_row_slab),
-            original_n=n_token,
-            row_start=z_pair_spec.row_range[0],
-        )
-
-        local_wv = serial_msa_pair_weighted_average(
-            pair_logits_row_slab.unsqueeze(0),
-            v.unsqueeze(0),
-        )
-        wv = gather_msa_rows_from_cp(
-            local_wv,
-            mesh,
-            token_dim=2,
-            original_tokens=n_token,
-        ).squeeze(0)
-        o = g * wv
-        o = o.reshape(*o.shape[:-2], self.n_heads * self.c)
-        return self.linear_no_bias_out(o)
-
     def forward(
         self,
         m: torch.Tensor,
         z: torch.Tensor,
-        z_pair_spec: Optional[FoldCPPairShardSpec] = None,
-        foldcp_mesh: Optional[FoldCPProcessMesh] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -592,7 +357,7 @@ class MSAPairWeightedAveraging(nn.Module):
         )  # [...,n_msa_sampled, n_token, n_heads * c]
         m = self.linear_no_bias_out(o)  # [...,n_msa_sampled, n_token, c_m]
         if m.shape[-3] > 5120:
-            del v, b, g, w, wv, o
+            del v, b, g, wv, o
         return m
 
 
@@ -612,21 +377,23 @@ class MSAStack(nn.Module):
         c_m: int = 64,
         c_z: int = 128,
         c: int = 8,
+        dropout: float = 0.15,
         msa_chunk_size: Optional[int] = 2048,
+        msa_max_size: Optional[int] = None,
     ) -> None:
         super(MSAStack, self).__init__()
         self.msa_pair_weighted_averaging = MSAPairWeightedAveraging(
             c_m=c_m, c=c, c_z=c_z
         )
         self.transition_m = Transition(c_in=c_m, n=4)
+        self.p_drop = dropout
         self.msa_chunk_size = msa_chunk_size
+        self.msa_max_size = msa_max_size
 
     def forward(
         self,
         m: torch.Tensor,
         z: torch.Tensor,
-        z_pair_spec: Optional[FoldCPPairShardSpec] = None,
-        foldcp_mesh: Optional[FoldCPProcessMesh] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -639,60 +406,64 @@ class MSAStack(nn.Module):
             torch.Tensor: updated msa embedding
                 [...,n_msa_sampled, n_token, c_m]
         """
-        return self.inference_forward(
+        if not self.training:
+            # MSA rows are independent: evaluate them in chunks, without the
+            # padding and checkpointing training uses.
+            chunk_size = self.msa_chunk_size or max(m.shape[-3], 1)
+            chunks = []
+            for chunk in torch.split(m, chunk_size, dim=-3):
+                chunk = chunk + self.msa_pair_weighted_averaging(chunk, z)
+                chunks.append(chunk + self.transition_m(chunk))
+            return torch.cat(chunks, dim=-3)
+
+        # Training pads to the configured depth so every step uses the same
+        # parameter/launch graph, and checkpoints each chunk.
+        original_depth = m.shape[-3]
+        padded_depth = max(original_depth, self.msa_max_size or original_depth)
+        m_work = pad_at_dim(
             m,
-            z,
-            self.msa_chunk_size,
-            z_pair_spec=z_pair_spec,
-            foldcp_mesh=foldcp_mesh,
+            dim=-3,
+            pad_length=(0, padded_depth - original_depth),
+            value=0,
         )
+        msa_update = self._training_chunk_forward(
+            self.msa_pair_weighted_averaging,
+            m_work,
+            z,
+        )
+        m = dropout_add_rowwise(
+            m,
+            msa_update.narrow(-3, 0, original_depth),
+            self.p_drop,
+            self.training,
+        )
+        m_work = pad_at_dim(
+            m,
+            dim=-3,
+            pad_length=(0, padded_depth - original_depth),
+            value=0,
+        )
+        transition = self._training_chunk_forward(self.transition_m, m_work, None)
+        return m + transition.narrow(-3, 0, original_depth)
 
-    def inference_forward(
+    def _training_chunk_forward(
         self,
+        module: nn.Module,
         m: torch.Tensor,
-        z: torch.Tensor,
-        chunk_size: Optional[int] = 2048,
-        z_pair_spec: Optional[FoldCPPairShardSpec] = None,
-        foldcp_mesh: Optional[FoldCPProcessMesh] = None,
+        z: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        """Inplace slice forward for saving memory
-        Args:
-            m (torch.Tensor): msa embedding
-                [..., n_msa_sampled, n_token, c_m]
-            z (torch.Tensor): pair embedding
-                [..., n_token, n_token, c_z]
-            chunk_num (int): size of each chunk for checkpointed block execution
+        """Checkpoint functional MSA chunks without mutating their inputs."""
 
-        Returns:
-            torch.Tensor: updated msa embedding
-                [..., n_msa_sampled, n_token, c_m]
-        """
-        num_msa = m.shape[-3]
-        if chunk_size is None:
-            chunk_size = max(num_msa, 1)
-        no_chunks = num_msa // chunk_size + (num_msa % chunk_size != 0)
-        for i in range(no_chunks):
-            start = i * chunk_size
-            end = min((i + 1) * chunk_size, num_msa)
-            # Use inplace to save memory
-            if foldcp_mesh is None:
-                msa_update = self.msa_pair_weighted_averaging(m[start:end, :, :], z)
-            else:
-                if z_pair_spec is None:
-                    raise ValueError("Fold-CP MSAStack requires z_pair_spec.")
-                msa_update = self.msa_pair_weighted_averaging._maybe_forward_foldcp(
-                    m[start:end, :, :],
-                    z,
-                    z_pair_spec,
-                    foldcp_mesh,
-                )
-                if msa_update is None:
-                    raise ValueError(
-                        "Fold-CP MSAStack currently expects m=[S,N,C] and z_local=[T,T,C]."
-                    )
-            m[start:end, :, :] += msa_update
-            m[start:end, :, :] += self.transition_m(m[start:end, :, :])
-        return m
+        chunk_size = self.msa_chunk_size or max(m.shape[-3], 1)
+        checkpoint_fn = get_checkpoint_fn()
+        outputs = []
+        for chunk in torch.split(m, chunk_size, dim=-3):
+            outputs.append(
+                checkpoint_fn(module, chunk, z)
+                if z is not None
+                else checkpoint_fn(module, chunk)
+            )
+        return torch.cat(outputs, dim=-3)
 
 
 class MSABlock(nn.Module):
@@ -719,7 +490,10 @@ class MSABlock(nn.Module):
         c_z: int = 128,
         c_hidden: int = 32,
         is_last_block: bool = False,
+        msa_dropout: float = 0.15,
+        pair_dropout: float = 0.25,
         msa_chunk_size: Optional[int] = 2048,
+        msa_max_size: Optional[int] = None,
         hidden_scale_up: bool = False,
     ) -> None:
         super(MSABlock, self).__init__()
@@ -731,7 +505,9 @@ class MSABlock(nn.Module):
         self.msa_stack = MSAStack(
             c_m=self.c_m,
             c_z=self.c_z,
+            dropout=msa_dropout,
             msa_chunk_size=msa_chunk_size,
+            msa_max_size=msa_max_size,
         )
 
         # Communication
@@ -743,367 +519,9 @@ class MSABlock(nn.Module):
         self.pair_stack = PairformerBlock(
             c_z=c_z,
             c_s=0,
+            dropout=pair_dropout,
             hidden_scale_up=hidden_scale_up,
         )
-
-    def _foldcp_opm_linear_out_chunked(
-        self,
-        a_local: torch.Tensor,
-        b_local: torch.Tensor,
-        mask_local: torch.Tensor,
-        mesh: FoldCPProcessMesh,
-    ) -> torch.Tensor:
-        opm = self.outer_product_mean_msa
-        ring = mesh.ring_comm()
-        mask_local = mask_local.to(dtype=a_local.dtype)
-        a_local = a_local * mask_local.unsqueeze(-1)
-        b_local = b_local * mask_local.unsqueeze(-1)
-
-        a_ready = ring.comm_2d_trans.exchange(a_local)
-        mask_a_ready = ring.comm_2d_trans.exchange(mask_local)
-        a_ready = ring.comm_row_init.exchange(a_ready)
-        mask_a_ready = ring.comm_row_init.exchange(mask_a_ready)
-        b_ready = ring.comm_col_init.exchange(b_local)
-        mask_b_ready = ring.comm_col_init.exchange(mask_local)
-
-        batch, _, n_local, c_hidden = a_local.shape
-        local_update = a_local.new_zeros((batch, n_local, n_local, opm.c_z))
-        norm = a_local.new_zeros((batch, n_local, n_local))
-        channel_chunk = int(os.environ.get("OPENDDE_FOLDCP_OPM_CHANNEL_CHUNK", "4"))
-        if channel_chunk <= 0:
-            channel_chunk = c_hidden
-
-        weight = opm.linear_out.weight
-        for step in range(ring.layout.shape[1]):
-            norm = norm + torch.einsum("bsi,bsj->bij", mask_a_ready, mask_b_ready)
-            for channel_start in range(0, c_hidden, channel_chunk):
-                channel_end = min(channel_start + channel_chunk, c_hidden)
-                outer_chunk = torch.einsum(
-                    "bsic,bsjd->bijcd",
-                    a_ready[..., channel_start:channel_end],
-                    b_ready,
-                )
-                outer_chunk = outer_chunk.reshape(outer_chunk.shape[:-2] + (-1,))
-                weight_slice = weight[
-                    :,
-                    channel_start * c_hidden : channel_end * c_hidden,
-                ]
-                if outer_chunk.dtype is torch.bfloat16:
-                    with torch.amp.autocast("cuda", enabled=False):
-                        local_update = local_update + F.linear(
-                            outer_chunk,
-                            weight_slice.to(dtype=outer_chunk.dtype),
-                            None,
-                        )
-                else:
-                    local_update = local_update + F.linear(
-                        outer_chunk,
-                        weight_slice.to(dtype=outer_chunk.dtype),
-                        None,
-                    )
-            if step < ring.layout.shape[1] - 1:
-                a_ready = ring.comm_row.exchange(a_ready)
-                mask_a_ready = ring.comm_row.exchange(mask_a_ready)
-                b_ready = ring.comm_col.exchange(b_ready)
-                mask_b_ready = ring.comm_col.exchange(mask_b_ready)
-
-        if opm.linear_out.bias is not None:
-            local_update = local_update + opm.linear_out.bias.to(
-                dtype=local_update.dtype
-            )
-        return local_update / (norm[..., None] + opm.eps)
-
-    def _foldcp_opm_norm(
-        self,
-        mask_local: torch.Tensor,
-        mesh: FoldCPProcessMesh,
-    ) -> torch.Tensor:
-        ring = mesh.ring_comm()
-        mask_ready = ring.comm_2d_trans.exchange(mask_local)
-        mask_ready = ring.comm_row_init.exchange(mask_ready)
-        mask_b_ready = ring.comm_col_init.exchange(mask_local)
-        batch, _, n_local = mask_local.shape
-        norm = mask_local.new_zeros((batch, n_local, n_local))
-        for step in range(ring.layout.shape[1]):
-            norm = norm + torch.einsum("bsi,bsj->bij", mask_ready, mask_b_ready)
-            if step < ring.layout.shape[1] - 1:
-                mask_ready = ring.comm_row.exchange(mask_ready)
-                mask_b_ready = ring.comm_col.exchange(mask_b_ready)
-        return norm
-
-    def _foldcp_add_opm_to_local_pair_no_grad(
-        self,
-        a_local: torch.Tensor,
-        b_local: torch.Tensor,
-        mask_local: torch.Tensor,
-        z_local: torch.Tensor,
-        mesh: FoldCPProcessMesh,
-    ) -> torch.Tensor:
-        opm = self.outer_product_mean_msa
-        ring = mesh.ring_comm()
-        mask_local = mask_local.to(dtype=a_local.dtype)
-        a_local = a_local * mask_local.unsqueeze(-1)
-        b_local = b_local * mask_local.unsqueeze(-1)
-
-        norm = self._foldcp_opm_norm(mask_local, mesh)
-        denom = norm[..., None] + opm.eps
-        squeeze_pair_batch = z_local.ndim == 3
-        if squeeze_pair_batch:
-            z_local = z_local.unsqueeze(0)
-        z_local = z_local.to(dtype=a_local.dtype)
-        z_local *= denom
-
-        a_ready = ring.comm_2d_trans.exchange(a_local)
-        a_ready = ring.comm_row_init.exchange(a_ready)
-        b_ready = ring.comm_col_init.exchange(b_local)
-
-        _, _, _, c_hidden = a_local.shape
-        channel_chunk = int(os.environ.get("OPENDDE_FOLDCP_OPM_CHANNEL_CHUNK", "4"))
-        if channel_chunk <= 0:
-            channel_chunk = c_hidden
-
-        weight = opm.linear_out.weight
-        for step in range(ring.layout.shape[1]):
-            for channel_start in range(0, c_hidden, channel_chunk):
-                channel_end = min(channel_start + channel_chunk, c_hidden)
-                outer_chunk = torch.einsum(
-                    "bsic,bsjd->bijcd",
-                    a_ready[..., channel_start:channel_end],
-                    b_ready,
-                )
-                outer_chunk = outer_chunk.reshape(outer_chunk.shape[:-2] + (-1,))
-                weight_slice = weight[
-                    :,
-                    channel_start * c_hidden : channel_end * c_hidden,
-                ]
-                if outer_chunk.dtype is torch.bfloat16:
-                    with torch.amp.autocast("cuda", enabled=False):
-                        z_local += F.linear(
-                            outer_chunk,
-                            weight_slice.to(dtype=outer_chunk.dtype),
-                            None,
-                        )
-                else:
-                    z_local += F.linear(
-                        outer_chunk,
-                        weight_slice.to(dtype=outer_chunk.dtype),
-                        None,
-                    )
-            if step < ring.layout.shape[1] - 1:
-                a_ready = ring.comm_row.exchange(a_ready)
-                b_ready = ring.comm_col.exchange(b_ready)
-
-        if opm.linear_out.bias is not None:
-            z_local += opm.linear_out.bias.to(dtype=z_local.dtype)
-        z_local /= denom
-        if squeeze_pair_batch:
-            z_local = z_local.squeeze(0)
-        return z_local
-
-    def _maybe_foldcp_mesh(self) -> Optional[FoldCPProcessMesh]:
-        if os.environ.get("OPENDDE_FOLDCP_MODE", "single") != "distributed":
-            return None
-        if not dist.is_available() or not dist.is_initialized():
-            return None
-
-        foldcp = FoldCPConfig.from_runtime_args(
-            mode="distributed",
-            size_dp=int(os.environ.get("OPENDDE_FOLDCP_SIZE_DP", "1")),
-            size_cp=int(os.environ.get("OPENDDE_FOLDCP_SIZE_CP", "4")),
-            devices=os.environ.get("OPENDDE_FOLDCP_DEVICES", ""),
-            metrics_jsonl=os.environ.get("OPENDDE_FOLDCP_METRICS_JSONL", ""),
-        )
-        return FoldCPProcessMesh.create(foldcp)
-
-    def _foldcp_outer_product_mean_local_update(
-        self,
-        m: torch.Tensor,
-        mesh: FoldCPProcessMesh,
-        chunk_size: Optional[int] = None,
-    ) -> torch.Tensor:
-        leading_shape = m.shape[:-3]
-        m_work = m.float() if is_fp16_enabled() else m
-        m_flat = m_work.reshape((-1,) + m_work.shape[-3:])
-        opm = self.outer_product_mean_msa
-
-        n_token = m_flat.shape[-2]
-        mesh_rows, mesh_cols = mesh.layout.shape
-        row_tile = (n_token + mesh_rows - 1) // mesh_rows
-        col_tile = (n_token + mesh_cols - 1) // mesh_cols
-        row_start = mesh.coord[0] * row_tile
-        col_start = mesh.coord[1] * col_tile
-        row_end = min(row_start + row_tile, n_token)
-        col_end = min(col_start + col_tile, n_token)
-
-        local_update = m_flat.new_zeros(
-            (m_flat.shape[0], row_tile, col_tile, opm.c_z)
-        )
-        if row_start < row_end and col_start < col_end:
-            ln = opm.layer_norm(m_flat)
-            a = opm.linear_1(ln).transpose(-2, -3).contiguous()
-            b = opm.linear_2(ln).transpose(-2, -3).contiguous()
-            local_outer = torch.einsum(
-                "brac,bdae->brdce",
-                a[:, row_start:row_end],
-                b[:, col_start:col_end],
-            )
-            local_outer = local_outer.reshape(
-                local_outer.shape[:-2] + (opm.c_hidden * opm.c_hidden,)
-            )
-            local_valid = foldcp_linear_with_source_launch_shape(
-                opm.linear_out,
-                local_outer,
-                source_rows=n_token * n_token,
-            )
-            mask = m_flat.new_ones(m_flat.shape[:-1]).unsqueeze(-1)
-            norm = torch.einsum(
-                "bsrc,bsdc->brdc",
-                mask[:, :, row_start:row_end],
-                mask[:, :, col_start:col_end],
-            )
-            norm = norm + opm.eps
-            local_valid = local_valid / norm
-            local_update[
-                :,
-                : row_end - row_start,
-                : col_end - col_start,
-            ] = local_valid
-
-        if leading_shape:
-            local_update = local_update.reshape(
-                leading_shape + local_update.shape[-3:]
-            )
-        else:
-            local_update = local_update.squeeze(0)
-        return local_update
-
-    def _maybe_add_foldcp_outer_product_mean(
-        self,
-        m: torch.Tensor,
-        z: torch.Tensor,
-    ) -> Optional[torch.Tensor]:
-        mesh = self._maybe_foldcp_mesh()
-        if mesh is None:
-            return None
-        local_update = self._foldcp_outer_product_mean_local_update(m, mesh)
-        z_local, z_spec = shard_pair_tensor(z, mesh, pair_dims=(-3, -2))
-        z_local = z_local + local_update
-        return gather_pair_tensor(z_local, z_spec, mesh.group_2d)
-
-    def _maybe_forward_foldcp_opm_pair_stack(
-        self,
-        m: torch.Tensor,
-        z: torch.Tensor,
-        pair_mask: Optional[torch.Tensor],
-        mesh: Optional[FoldCPProcessMesh] = None,
-        z_local: Optional[torch.Tensor] = None,
-        z_spec: Optional[FoldCPPairShardSpec] = None,
-    ) -> Optional[torch.Tensor]:
-        mesh = mesh or self._maybe_foldcp_mesh()
-        if mesh is None:
-            return None
-
-        if z_local is None or z_spec is None:
-            z_local, z_spec = shard_pair_tensor(z, mesh, pair_dims=(-3, -2))
-        if pair_mask is None:
-            mask_local = None
-        else:
-            mask_local, _ = shard_pair_tensor(pair_mask, mesh, pair_dims=(-2, -1))
-        z_local = self._forward_foldcp_local_pair_update(
-            m=m,
-            z_local=z_local,
-            mesh=mesh,
-            mask_local=mask_local,
-        )
-        return gather_pair_tensor(z_local, z_spec, mesh.group_2d)
-
-    def _forward_foldcp_local_pair_update(
-        self,
-        m: torch.Tensor,
-        z_local: torch.Tensor,
-        z_spec: FoldCPPairShardSpec,
-        mesh: FoldCPProcessMesh,
-        mask_local: Optional[torch.Tensor],
-        chunk_size: Optional[int] = None,
-    ) -> torch.Tensor:
-        """Apply OPM and the pair stack while keeping `z` as a local CP tile."""
-
-        use_inplace_denom = not torch.are_deterministic_algorithms_enabled()
-        if torch.is_grad_enabled() or not use_inplace_denom:
-            local_update = self._foldcp_outer_product_mean_local_update(
-                m,
-                mesh,
-                chunk_size=chunk_size,
-            )
-            z_local = z_local + local_update
-        else:
-            leading_shape = m.shape[:-3]
-            m_work = m.float() if is_fp16_enabled() else m
-            m_flat = m_work.reshape((-1,) + m_work.shape[-3:])
-            mask_flat = m_flat.new_ones(m_flat.shape[:-1])
-            m_local, _ = shard_msa_tensor_for_opm(
-                m_flat,
-                mesh,
-                seq_dim=1,
-                token_dim=2,
-            )
-            mask_local_opm, _ = shard_msa_tensor_for_opm(
-                mask_flat,
-                mesh,
-                seq_dim=1,
-                token_dim=2,
-            )
-            opm = self.outer_product_mean_msa
-            local_ln = opm.layer_norm(m_local)
-            a_local = opm.linear_1(local_ln)
-            b_local = opm.linear_2(local_ln)
-            z_local = self._foldcp_add_opm_to_local_pair_no_grad(
-                a_local,
-                b_local,
-                mask_local_opm,
-                z_local,
-                mesh,
-            )
-            if leading_shape:
-                z_local = z_local.reshape(leading_shape + z_local.shape[-3:])
-        z_local = distributed_pairformer_block_pair_update(
-            self.pair_stack,
-            z_local,
-            mesh,
-            mask_local,
-            z_spec,
-            chunk_size,
-        )
-        return z_local
-
-    def forward_foldcp_local(
-        self,
-        m: torch.Tensor,
-        z_local: torch.Tensor,
-        z_spec: FoldCPPairShardSpec,
-        mesh: FoldCPProcessMesh,
-        mask_local: Optional[torch.Tensor],
-        chunk_size: Optional[int] = None,
-    ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
-        """Run one MSABlock on CP local pair tiles without gathering full z."""
-
-        m = self.msa_stack(
-            m,
-            z_local,
-            z_pair_spec=z_spec,
-            foldcp_mesh=mesh,
-        )
-        z_local = self._forward_foldcp_local_pair_update(
-            m=m,
-            z_local=z_local,
-            z_spec=z_spec,
-            mesh=mesh,
-            mask_local=mask_local,
-            chunk_size=chunk_size,
-        )
-        if self.is_last_block:
-            return None, z_local
-        return m, z_local
 
     def forward(
         self,
@@ -1112,7 +530,6 @@ class MSABlock(nn.Module):
         pair_mask,
         triangle_multiplicative: str = "torch",
         triangle_attention: str = "torch",
-        inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
     ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
         """
@@ -1129,7 +546,6 @@ class MSABlock(nn.Module):
             triangle_attention: Triangle attention implementation type.
                 - "torch" (default): PyTorch native implementation
                 - "cuequivariance": cuEquivariance implementation
-            inplace_safe (bool): Whether it is safe to use inplace operations. Defaults to False.
             chunk_size (Optional[int]): Chunk size for memory-efficient operations. Defaults to None.
 
         Returns:
@@ -1138,41 +554,16 @@ class MSABlock(nn.Module):
                 [...,n_token, n_token, c_z]
         """
         # Boltz updates MSA first, then writes the refreshed MSA state back to z.
-        mesh = self._maybe_foldcp_mesh()
-        if mesh is None:
-            m = self.msa_stack(m, z)
-            foldcp_z = None
-        else:
-            z_local, z_spec = shard_pair_tensor(z, mesh, pair_dims=(-3, -2))
-            mask_local = (
-                None
-                if pair_mask is None
-                else shard_pair_tensor(pair_mask, mesh, pair_dims=(-2, -1))[0]
-            )
-            m, z_local = self.forward_foldcp_local(
-                m=m,
-                z_local=z_local,
-                z_spec=z_spec,
-                mesh=mesh,
-                mask_local=mask_local,
-                chunk_size=chunk_size,
-            )
-            foldcp_z = gather_pair_tensor(z_local, z_spec, mesh.group_2d)
-        if foldcp_z is None:
-            z = z + self.outer_product_mean_msa(
-                m, inplace_safe=inplace_safe, chunk_size=chunk_size
-            )
-            _, z = self.pair_stack(
-                s=None,
-                z=z,
-                pair_mask=pair_mask,
-                triangle_multiplicative=triangle_multiplicative,
-                triangle_attention=triangle_attention,
-                inplace_safe=inplace_safe,
-                chunk_size=chunk_size,
-            )
-        else:
-            z = foldcp_z
+        m = self.msa_stack(m, z)
+        z = z + self.outer_product_mean_msa(m, chunk_size=chunk_size)
+        _, z = self.pair_stack(
+            s=None,
+            z=z,
+            pair_mask=pair_mask,
+            triangle_multiplicative=triangle_multiplicative,
+            triangle_attention=triangle_attention,
+            chunk_size=chunk_size,
+        )
         if self.is_last_block:
             return None, z
         return m, z
@@ -1205,6 +596,8 @@ class MSAModule(nn.Module):
         c_m: int = 64,
         c_z: int = 128,
         c_s_inputs: int = 449,
+        msa_dropout: float = 0.15,
+        pair_dropout: float = 0.25,
         blocks_per_ckpt: Optional[int] = 1,
         msa_chunk_size: Optional[int] = 2048,
         msa_configs: Optional[dict[str, Any]] = None,
@@ -1225,10 +618,15 @@ class MSAModule(nn.Module):
 
         if msa_configs is None or "msa_depth" not in msa_configs:
             raise ValueError("MSA config must define msa_depth.")
-        self.msa_depth = int(msa_configs["msa_depth"])
-
-        if self.msa_depth <= 0:
-            raise ValueError("MSA msa_depth must be positive.")
+        msa_depth = msa_configs["msa_depth"]
+        if isinstance(msa_depth, (int, float)):
+            self.train_msa_depth = int(msa_depth)
+            self.eval_msa_depth = int(msa_depth)
+        else:
+            self.train_msa_depth = int(msa_depth["train"])
+            self.eval_msa_depth = int(msa_depth["test"])
+        if self.train_msa_depth <= 0 or self.eval_msa_depth <= 0:
+            raise ValueError("MSA msa_depth train/test must both be positive.")
         self.linear_no_bias_m = LinearNoBias(
             in_features=32 + 1 + 1, out_features=self.c_m
         )
@@ -1243,7 +641,10 @@ class MSAModule(nn.Module):
                 c_m=self.c_m,
                 c_z=c_z,
                 is_last_block=(i + 1 == n_blocks),
+                msa_dropout=msa_dropout,
+                pair_dropout=pair_dropout,
                 msa_chunk_size=self.msa_chunk_size,
+                msa_max_size=self.train_msa_depth,
                 hidden_scale_up=hidden_scale_up,
             )
             self.blocks.append(block)
@@ -1253,7 +654,6 @@ class MSAModule(nn.Module):
         pair_mask: Optional[torch.Tensor],
         triangle_multiplicative: str = "torch",
         triangle_attention: str = "torch",
-        inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
     ):
         blocks = [
@@ -1262,101 +662,16 @@ class MSAModule(nn.Module):
                 pair_mask=pair_mask,
                 triangle_multiplicative=triangle_multiplicative,
                 triangle_attention=triangle_attention,
-                inplace_safe=inplace_safe,
                 chunk_size=chunk_size,
             )
             for b in self.blocks
         ]
         return blocks
 
-    def one_hot_fp32(
-        self,
-        tensor: torch.Tensor,
-        num_classes: int,
-        dtype=torch.float32,
-    ) -> torch.Tensor:
-        """like F.one_hot, but output dtype is float32.
-
-        Args:
-            tensor (torch.Tensor): the input tensor
-            num_classes (int): num_classes
-            dtype (torch.float32, optional): the output dtype. Defaults to torch.float32.
-
-        Returns:
-            torch.Tensor: the one-hot encoded tensor with shape
-                [..., n_msa_sampled, N_token, num_classes]
-        """
-        shape = tensor.shape
-        one_hot_tensor = torch.zeros(
-            *shape, num_classes, dtype=dtype, device=tensor.device
-        )
-        one_hot_tensor.scatter_(len(shape), tensor.unsqueeze(-1), 1)
-        return one_hot_tensor
-
-    def _maybe_foldcp_mesh(self) -> Optional[FoldCPProcessMesh]:
-        if os.environ.get("OPENDDE_FOLDCP_MODE", "single") != "distributed":
-            return None
-        if not dist.is_available() or not dist.is_initialized():
-            return None
-        if torch.is_grad_enabled():
-            return None
-
-        foldcp = FoldCPConfig.from_runtime_args(
-            mode="distributed",
-            size_dp=int(os.environ.get("OPENDDE_FOLDCP_SIZE_DP", "1")),
-            size_cp=int(os.environ.get("OPENDDE_FOLDCP_SIZE_CP", "4")),
-            devices=os.environ.get("OPENDDE_FOLDCP_DEVICES", ""),
-            metrics_jsonl=os.environ.get("OPENDDE_FOLDCP_METRICS_JSONL", ""),
-        )
-        return FoldCPProcessMesh.create(foldcp)
-
-    def _maybe_forward_foldcp_blocks(
-        self,
-        msa_sample: torch.Tensor,
-        z: torch.Tensor,
-        pair_mask: Optional[torch.Tensor],
-        z_spec: Optional[FoldCPPairShardSpec] = None,
-        mesh: Optional[FoldCPProcessMesh] = None,
-        z_is_local: bool = False,
-        return_local_pair: bool = False,
-        chunk_size: Optional[int] = None,
-    ) -> Optional[torch.Tensor | tuple[torch.Tensor, FoldCPPairShardSpec]]:
-        mesh = mesh or self._maybe_foldcp_mesh()
-        if mesh is None:
-            return None
-
-        if z_is_local:
-            if z_spec is None:
-                raise ValueError("z_spec is required when z_is_local=True.")
-            z_local = z.contiguous()
-        else:
-            z_local, z_spec = shard_pair_tensor(z, mesh, pair_dims=(-3, -2))
-        if pair_mask is None:
-            mask_local = None
-        else:
-            mask_local, _ = shard_pair_tensor(pair_mask, mesh, pair_dims=(-2, -1))
-
-        m: Optional[torch.Tensor] = msa_sample
-        for block in self.blocks:
-            if m is None:
-                break
-            m, z_local = block.forward_foldcp_local(
-                m=m,
-                z_local=z_local,
-                z_spec=z_spec,
-                mesh=mesh,
-                mask_local=mask_local,
-                chunk_size=chunk_size,
-            )
-        if return_local_pair:
-            return z_local.contiguous(), z_spec
-        return gather_pair_tensor(z_local, z_spec, mesh.group_2d)
-
     def _prepare_msa_sample(
         self,
         input_feature_dict: dict[str, Any],
         s_inputs: torch.Tensor,
-        z_token_dim: int,
     ) -> Optional[torch.Tensor]:
         # If n_blocks < 1, return z unchanged.
         if self.n_blocks < 1:
@@ -1369,21 +684,15 @@ class MSAModule(nn.Module):
         msa_feat = subsample_msa_feature_dict_valid_first(
             feat_dict=input_feature_dict,
             dim_dict={feat_name: -2 for feat_name in self.input_feature},
-            num_msa=self.msa_depth,
+            num_msa=self.train_msa_depth if self.training else self.eval_msa_depth,
             msa_mask=input_feature_dict.get("msa_mask"),
             gap_token=self.input_feature["msa"] - 1,
         )
         # pylint: disable=E1102
-        if z_token_dim > 2000:
-            msa_feat["msa"] = self.one_hot_fp32(
-                msa_feat["msa"],
-                num_classes=self.input_feature["msa"],
-            )
-        else:
-            msa_feat["msa"] = torch.nn.functional.one_hot(
-                msa_feat["msa"],
-                num_classes=self.input_feature["msa"],
-            )
+        msa_feat["msa"] = torch.nn.functional.one_hot(
+            msa_feat["msa"],
+            num_classes=self.input_feature["msa"],
+        )
 
         target_shape = msa_feat["msa"].shape[:-1]
         msa_sample = torch.cat(
@@ -1397,40 +706,6 @@ class MSAModule(nn.Module):
         msa_sample = self.linear_no_bias_m(msa_sample)
         return msa_sample + self.linear_no_bias_s(s_inputs)
 
-    def forward_foldcp_local_pair(
-        self,
-        input_feature_dict: dict[str, Any],
-        z_local: torch.Tensor,
-        z_spec: FoldCPPairShardSpec,
-        s_inputs: torch.Tensor,
-        pair_mask: Optional[torch.Tensor],
-        mesh: FoldCPProcessMesh,
-        triangle_multiplicative: str = "torch",
-        triangle_attention: str = "torch",
-        inplace_safe: bool = False,
-        chunk_size: Optional[int] = None,
-    ) -> tuple[torch.Tensor, FoldCPPairShardSpec]:
-        msa_sample = self._prepare_msa_sample(
-            input_feature_dict=input_feature_dict,
-            s_inputs=s_inputs,
-            z_token_dim=z_spec.original_shape[z_spec.pair_dims[0]],
-        )
-        if msa_sample is None:
-            return z_local.contiguous(), z_spec
-        result = self._maybe_forward_foldcp_blocks(
-            msa_sample=msa_sample,
-            z=z_local,
-            pair_mask=pair_mask,
-            z_spec=z_spec,
-            mesh=mesh,
-            z_is_local=True,
-            return_local_pair=True,
-            chunk_size=chunk_size,
-        )
-        if result is None:
-            raise RuntimeError("Fold-CP local MSA path requires an initialized mesh.")
-        return result
-
     def forward(
         self,
         input_feature_dict: dict[str, Any],
@@ -1439,7 +714,6 @@ class MSAModule(nn.Module):
         pair_mask: torch.Tensor,
         triangle_multiplicative: str = "torch",
         triangle_attention: str = "torch",
-        inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
     ) -> torch.Tensor:
         """
@@ -1458,7 +732,6 @@ class MSAModule(nn.Module):
             triangle_attention: Triangle attention implementation type.
                 - "torch" (default): PyTorch native implementation
                 - "cuequivariance": cuEquivariance implementation
-            inplace_safe (bool): Whether it is safe to use inplace operations. Defaults to False.
             chunk_size (Optional[int]): Chunk size for memory-efficient operations. Defaults to None.
 
         Returns:
@@ -1468,24 +741,13 @@ class MSAModule(nn.Module):
         msa_sample = self._prepare_msa_sample(
             input_feature_dict=input_feature_dict,
             s_inputs=s_inputs,
-            z_token_dim=z.shape[-2],
         )
         if msa_sample is None:
             return z
-        foldcp_z = self._maybe_forward_foldcp_blocks(
-            msa_sample=msa_sample,
-            z=z,
-            pair_mask=pair_mask,
-            chunk_size=chunk_size,
-        )
-        if foldcp_z is not None:
-            return foldcp_z
-
         blocks = self._prep_blocks(
             pair_mask=pair_mask,
             triangle_multiplicative=triangle_multiplicative,
             triangle_attention=triangle_attention,
-            inplace_safe=inplace_safe,
             chunk_size=chunk_size,
         )
         blocks_per_ckpt = self.blocks_per_ckpt
@@ -1497,6 +759,26 @@ class MSAModule(nn.Module):
             blocks_per_ckpt=blocks_per_ckpt,
         )
         return z
+
+
+def _get_template_geometry_mask(
+    input_feature_dict: dict[str, Any],
+    template_id: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Mask geometry by shared template coordinate-frame provenance."""
+    visibility_ids = input_feature_dict.get("template_visibility_id")
+    if visibility_ids is None:
+        asym_id = input_feature_dict["asym_id"]
+        return (asym_id[:, None] == asym_id[None, :]).to(dtype)
+
+    visibility = visibility_ids[template_id]
+    geometry_mask = visibility[:, None] == visibility[None, :]
+    token_masks = input_feature_dict.get("template_token_mask")
+    if token_masks is not None:
+        token_mask = token_masks[template_id].bool()
+        geometry_mask = geometry_mask & token_mask[:, None] & token_mask[None, :]
+    return geometry_mask.to(dtype)
 
 
 class TemplateEmbedder(nn.Module):
@@ -1519,6 +801,7 @@ class TemplateEmbedder(nn.Module):
         c: int = 64,
         c_z: int = 128,
         num_intermediate_factor: int = 2,
+        dropout: float = 0.25,
         blocks_per_ckpt: Optional[int] = None,
         hidden_scale_up: bool = False,
     ) -> None:
@@ -1551,6 +834,7 @@ class TemplateEmbedder(nn.Module):
             c_z=c,
             n_blocks=self.n_blocks,
             num_intermediate_factor=num_intermediate_factor,
+            dropout=dropout,
             blocks_per_ckpt=blocks_per_ckpt,
             hidden_scale_up=hidden_scale_up,
         )
@@ -1565,7 +849,6 @@ class TemplateEmbedder(nn.Module):
         pair_mask: Optional[torch.Tensor] = None,
         triangle_attention: str = "torch",
         triangle_multiplicative: str = "torch",
-        inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
     ) -> Union[torch.Tensor, int]:
         """
@@ -1587,9 +870,6 @@ class TemplateEmbedder(nn.Module):
         if "template_aatype" not in input_feature_dict or self.n_blocks < 1:
             # Compatible with the OpenDDE 0.5.0 model series
             return 0
-        asym_id = input_feature_dict["asym_id"]
-        multichain_mask = (asym_id[:, None] == asym_id[None, :]).to(z.dtype)
-
         num_residues = z.shape[0]
         # determine whether the number of templates is the configured maximum value, otherwise error out
         num_templates = input_feature_dict["template_aatype"].shape[0]
@@ -1601,15 +881,19 @@ class TemplateEmbedder(nn.Module):
         z = self.layernorm_z(z)
         u = 0
         for template_id in range(num_templates):
+            template_geometry_mask = _get_template_geometry_mask(
+                input_feature_dict=input_feature_dict,
+                template_id=template_id,
+                dtype=z.dtype,
+            )
             u = u + self.single_template_forward(
                 template_id=template_id,
                 input_feature_dict=input_feature_dict,
                 z=z,
                 pair_mask=pair_mask,
-                multichain_mask=multichain_mask,
+                template_geometry_mask=template_geometry_mask,
                 triangle_attention=triangle_attention,
                 triangle_multiplicative=triangle_multiplicative,
-                inplace_safe=inplace_safe,
                 chunk_size=chunk_size,
             )
         u = u / (1e-7 + num_templates)
@@ -1617,289 +901,24 @@ class TemplateEmbedder(nn.Module):
         assert u.shape == (num_residues, num_residues, query_num_channels)
         return u
 
-    @staticmethod
-    def _local_pair_mask_from_asym_id(
-        asym_id: torch.Tensor,
-        z_spec: FoldCPPairShardSpec,
-        reference: torch.Tensor,
-    ) -> torch.Tensor:
-        row_start, row_end = z_spec.row_range
-        col_start, col_end = z_spec.col_range
-        n_token = z_spec.original_shape[z_spec.pair_dims[0]]
-        valid_row_end = min(row_end, n_token)
-        valid_col_end = min(col_end, n_token)
-        local = reference.new_zeros(z_spec.local_shape[:-1])
-        if row_start >= valid_row_end or col_start >= valid_col_end:
-            return local
-        row_ids = asym_id[row_start:valid_row_end]
-        col_ids = asym_id[col_start:valid_col_end]
-        valid_rows = valid_row_end - row_start
-        valid_cols = valid_col_end - col_start
-        local[:valid_rows, :valid_cols] = (row_ids[:, None] == col_ids[None, :]).to(
-            dtype=reference.dtype,
-            device=reference.device,
-        )
-        return local
-
-    @staticmethod
-    def _local_valid_pair_mask(
-        z_spec: FoldCPPairShardSpec,
-        reference: torch.Tensor,
-    ) -> torch.Tensor:
-        row_start, row_end = z_spec.row_range
-        col_start, col_end = z_spec.col_range
-        n_token = z_spec.original_shape[z_spec.pair_dims[0]]
-        valid_row_end = min(row_end, n_token)
-        valid_col_end = min(col_end, n_token)
-        local = reference.new_zeros(z_spec.local_shape[:-1])
-        if row_start >= valid_row_end or col_start >= valid_col_end:
-            return local
-        valid_rows = valid_row_end - row_start
-        valid_cols = valid_col_end - col_start
-        local[:valid_rows, :valid_cols] = 1
-        return local
-
-    @staticmethod
-    def _local_restype_pair_features(
-        aatype: torch.Tensor,
-        z_spec: FoldCPPairShardSpec,
-        reference: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        row_start, row_end = z_spec.row_range
-        col_start, col_end = z_spec.col_range
-        n_token = z_spec.original_shape[z_spec.pair_dims[0]]
-        valid_row_end = min(row_end, n_token)
-        valid_col_end = min(col_end, n_token)
-        n_restype = len(STD_RESIDUES_WITH_GAP)
-        row_local = reference.new_zeros(*z_spec.local_shape[:-1], n_restype)
-        col_local = reference.new_zeros(*z_spec.local_shape[:-1], n_restype)
-        if row_start >= valid_row_end or col_start >= valid_col_end:
-            return col_local, row_local
-
-        valid_rows = valid_row_end - row_start
-        valid_cols = valid_col_end - col_start
-        aatype = F.one_hot(aatype, num_classes=n_restype).to(
-            dtype=reference.dtype,
-            device=reference.device,
-        )
-        row_feat = aatype[row_start:valid_row_end]
-        col_feat = aatype[col_start:valid_col_end]
-        col_local[:valid_rows, :valid_cols, :] = col_feat[None, :, :].expand(
-            valid_rows, valid_cols, n_restype
-        )
-        row_local[:valid_rows, :valid_cols, :] = row_feat[:, None, :].expand(
-            valid_rows, valid_cols, n_restype
-        )
-        return col_local, row_local
-
-    def _shard_template_pair_feature(
-        self,
-        tensor: torch.Tensor,
-        mesh: FoldCPProcessMesh,
-    ) -> torch.Tensor:
-        pair_dims = (-3, -2) if tensor.ndim >= 3 else (-2, -1)
-        local, _ = shard_pair_tensor(tensor, mesh, pair_dims=pair_dims)
-        return local
-
-    def _linear_no_bias_source_stride_tile(
-        self,
-        linear: torch.nn.Module,
-        z_local: torch.Tensor,
-        z_spec: FoldCPPairShardSpec,
-        *,
-        source_rows: Optional[int] = None,
-    ) -> torch.Tensor:
-        row_dim, col_dim = z_spec.pair_dims
-        row_start, row_end = z_spec.row_range
-        col_start, col_end = z_spec.col_range
-        n_row = z_spec.original_shape[row_dim]
-        n_col = z_spec.original_shape[col_dim]
-        valid_rows = max(0, min(row_end, n_row) - row_start)
-        valid_cols = max(0, min(col_end, n_col) - col_start)
-        if valid_rows == 0 or valid_cols == 0:
-            return linear(z_local)
-
-        local_rows = z_local.shape[row_dim]
-        local_cols = z_local.shape[col_dim]
-        valid_local_slices = [slice(None)] * z_local.ndim
-        valid_local_slices[row_dim] = slice(0, valid_rows)
-        valid_local_slices[col_dim] = slice(0, valid_cols)
-        z_valid = z_local[tuple(valid_local_slices)]
-
-        z_projected = foldcp_pair_row_slab_linear_with_source_launch_policy(
-            linear,
-            z_valid,
-            original_n=n_row,
-            row_start=row_start,
-            col_start=col_start,
-            valid_rows=valid_rows,
-            valid_cols=valid_cols,
-        )
-
-        if valid_rows == local_rows and valid_cols == local_cols:
-            return z_projected
-
-        local_projected = linear(z_local)
-        output_slices = [slice(None)] * local_projected.ndim
-        output_slices[row_dim] = slice(0, valid_rows)
-        output_slices[col_dim] = slice(0, valid_cols)
-        local_projected[tuple(output_slices)] = z_projected
-        return local_projected
-
-    def _linear_no_bias_z_source_stride_tile(
-        self,
-        z_local: torch.Tensor,
-        z_spec: FoldCPPairShardSpec,
-    ) -> torch.Tensor:
-        return self._linear_no_bias_source_stride_tile(
-            self.linear_no_bias_z,
-            z_local,
-            z_spec,
-            source_rows=(
-                z_spec.original_shape[z_spec.pair_dims[0]]
-                * z_spec.original_shape[z_spec.pair_dims[1]]
-            ),
-        )
-
-    def _linear_no_bias_a_source_stride_tile(
-        self,
-        a_local: torch.Tensor,
-        z_spec: FoldCPPairShardSpec,
-    ) -> torch.Tensor:
-        return self._linear_no_bias_source_stride_tile(
-            self.linear_no_bias_a,
-            a_local,
-            z_spec,
-        )
-
-    def forward_foldcp_local_pair(
-        self,
-        input_feature_dict: dict[str, Any],
-        z_local: torch.Tensor,
-        z_spec: FoldCPPairShardSpec,
-        mesh: FoldCPProcessMesh,
-        pair_mask: Optional[torch.Tensor] = None,
-        triangle_attention: str = "torch",
-        triangle_multiplicative: str = "torch",
-        inplace_safe: bool = False,
-        chunk_size: Optional[int] = None,
-    ) -> tuple[Optional[torch.Tensor], FoldCPPairShardSpec]:
-        if "template_aatype" not in input_feature_dict or self.n_blocks < 1:
-            return None, z_spec
-
-        num_templates = input_feature_dict["template_aatype"].shape[0]
-        pair_mask_local = (
-            self._local_valid_pair_mask(z_spec=z_spec, reference=z_local)
-            if pair_mask is None
-            else shard_pair_tensor(pair_mask, mesh, pair_dims=(-2, -1))[0]
-        )
-        multichain_mask_local = self._local_pair_mask_from_asym_id(
-            asym_id=input_feature_dict["asym_id"],
-            z_spec=z_spec,
-            reference=z_local,
-        )
-
-        z_norm_local = self.layernorm_z(z_local)
-        u_local = z_local.new_zeros(*z_spec.local_shape[:-1], self.c)
-        for template_id in range(num_templates):
-            v_local = self.single_template_forward_foldcp_local(
-                template_id=template_id,
-                input_feature_dict=input_feature_dict,
-                z_local=z_norm_local,
-                z_spec=z_spec,
-                mesh=mesh,
-                pair_mask_local=pair_mask_local,
-                multichain_mask_local=multichain_mask_local,
-                chunk_size=chunk_size,
-            )
-            u_local = u_local + v_local
-        u_local = u_local / (1e-7 + num_templates)
-        u_local = self.linear_no_bias_u(self.relu(u_local))
-        return u_local.contiguous(), z_spec
-
-    def single_template_forward_foldcp_local(
-        self,
-        template_id: int,
-        input_feature_dict: dict[str, Any],
-        z_local: torch.Tensor,
-        z_spec: FoldCPPairShardSpec,
-        mesh: FoldCPProcessMesh,
-        pair_mask_local: torch.Tensor,
-        multichain_mask_local: torch.Tensor,
-        chunk_size: Optional[int] = None,
-    ) -> torch.Tensor:
-        dgram = self._shard_template_pair_feature(
-            input_feature_dict["template_distogram"][template_id],
-            mesh,
-        )
-        pseudo_beta_mask_2d = self._shard_template_pair_feature(
-            input_feature_dict["template_pseudo_beta_mask"][template_id],
-            mesh,
-        )
-        dgram = dgram * multichain_mask_local[..., None] * pair_mask_local[..., None]
-        pseudo_beta_mask_2d = (
-            pseudo_beta_mask_2d * multichain_mask_local * pair_mask_local
-        )
-
-        aatype_col, aatype_row = self._local_restype_pair_features(
-            input_feature_dict["template_aatype"][template_id],
-            z_spec=z_spec,
-            reference=z_local,
-        )
-
-        unit_vector = self._shard_template_pair_feature(
-            input_feature_dict["template_unit_vector"][template_id],
-            mesh,
-        )
-        unit_vector = (
-            unit_vector * multichain_mask_local[..., None] * pair_mask_local[..., None]
-        )
-
-        backbone_mask_2d = self._shard_template_pair_feature(
-            input_feature_dict["template_backbone_frame_mask"][template_id],
-            mesh,
-        )
-        backbone_mask_2d = backbone_mask_2d * multichain_mask_local * pair_mask_local
-
-        at = torch.concat(
-            [
-                dgram,
-                pseudo_beta_mask_2d.unsqueeze(-1),
-                aatype_col,
-                aatype_row,
-                unit_vector,
-                backbone_mask_2d.unsqueeze(-1),
-            ],
-            dim=-1,
-        )
-        v_local = self._linear_no_bias_z_source_stride_tile(
-            z_local,
-            z_spec,
-        ) + self._linear_no_bias_a_source_stride_tile(at, z_spec)
-        v_local = distributed_pairformer_stack_pair_update(
-            self.pairformer_stack,
-            v_local,
-            mesh,
-            pair_mask_local,
-            z_spec,
-            chunk_size,
-        )
-        return self.layernorm_v(v_local)
-
     def single_template_forward(
         self,
         template_id: int,
         input_feature_dict: dict[str, Any],
         z: torch.Tensor,
         pair_mask: Optional[torch.Tensor] = None,
-        multichain_mask: Optional[torch.Tensor] = None,
+        template_geometry_mask: Optional[torch.Tensor] = None,
         triangle_attention: str = "torch",
         triangle_multiplicative: str = "torch",
-        inplace_safe: bool = False,
         chunk_size: Optional[int] = None,
     ) -> torch.Tensor:
         assert pair_mask is not None
-        assert multichain_mask is not None
+        if template_geometry_mask is None:
+            template_geometry_mask = _get_template_geometry_mask(
+                input_feature_dict=input_feature_dict,
+                template_id=template_id,
+                dtype=z.dtype,
+            )
         to_concat = []
 
         dgram = input_feature_dict["template_distogram"][
@@ -1908,9 +927,9 @@ class TemplateEmbedder(nn.Module):
         pseudo_beta_mask_2d = input_feature_dict["template_pseudo_beta_mask"][
             template_id
         ]
-        dgram = dgram * multichain_mask[..., None] * pair_mask[..., None]
+        dgram = dgram * template_geometry_mask[..., None] * pair_mask[..., None]
         pseudo_beta_mask_2d = (
-            pseudo_beta_mask_2d * multichain_mask * pair_mask
+            pseudo_beta_mask_2d * template_geometry_mask * pair_mask
         )  # [N_token, N_token]
         to_concat.append(dgram)
         to_concat.append(pseudo_beta_mask_2d.unsqueeze(-1))
@@ -1922,14 +941,14 @@ class TemplateEmbedder(nn.Module):
 
         unit_vector = input_feature_dict["template_unit_vector"][template_id]
         unit_vector = (
-            unit_vector * multichain_mask[..., None] * pair_mask[..., None]
+            unit_vector * template_geometry_mask[..., None] * pair_mask[..., None]
         )  # [N_token, N_token, 3]
         to_concat.append(unit_vector)
 
         backbone_mask_2d = input_feature_dict["template_backbone_frame_mask"][
             template_id
         ]
-        backbone_mask_2d = backbone_mask_2d * multichain_mask * pair_mask
+        backbone_mask_2d = backbone_mask_2d * template_geometry_mask * pair_mask
         to_concat.append(backbone_mask_2d.unsqueeze(-1))
 
         at = torch.concat(to_concat, dim=-1)
@@ -1940,7 +959,6 @@ class TemplateEmbedder(nn.Module):
             pair_mask=pair_mask,
             triangle_multiplicative=triangle_multiplicative,
             triangle_attention=triangle_attention,
-            inplace_safe=inplace_safe,
             chunk_size=chunk_size,
         )
         v = self.layernorm_v(v)

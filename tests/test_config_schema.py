@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 """Golden tests for the typed config view (opendde.config.schema).
 
 These guard the behaviour-preserving migration: the typed ``OpenDDEConfig`` must
@@ -8,7 +10,7 @@ and must keep the ``ml_collections.ConfigDict`` access patterns used across the
 
 import copy
 
-from opendde.config.config import parse_configs
+from opendde.config.common.parser import parse_configs
 from opendde.config.inference import build_inference_config, make_base_inference_config
 from opendde.config.schema import BaseConfig, OpenDDEConfig
 
@@ -62,13 +64,13 @@ def test_build_inference_config_returns_typed_model():
     cfg = build_inference_config(fill_required_with_null=True)
     assert isinstance(cfg, OpenDDEConfig)
     # representative leaf types
-    assert isinstance(cfg.c_z, int) and cfg.c_z == 384
-    assert isinstance(cfg.model.pairformer.c_z, int) and cfg.model.pairformer.c_z == 384
+    assert isinstance(cfg.c_z, int) and cfg.c_z == 512
+    assert isinstance(cfg.model.pairformer.c_z, int) and cfg.model.pairformer.c_z == 512
     assert cfg.dtype in ("bf16", "fp32")
     # Default is empty ("unset"); resolved at run time to CLI > JSON > random seed.
     assert isinstance(cfg.seeds, list) and cfg.seeds == []
     assert isinstance(cfg.infer_setting.chunk_size_thresholds, dict)
-    assert cfg.infer_setting.chunk_size_thresholds["2048"] == 256
+    assert cfg.infer_setting.chunk_size_thresholds["1341"] == 256
 
 
 def test_configdict_access_compatibility():
@@ -87,7 +89,9 @@ def test_configdict_access_compatibility():
         "c_token": 384,
     }
     # `.to_dict()` parity with `.model_dump()`
-    assert cfg.model.diffusion_module.to_dict() == cfg.model.diffusion_module.model_dump()
+    assert (
+        cfg.model.diffusion_module.to_dict() == cfg.model.diffusion_module.model_dump()
+    )
 
 
 def test_runtime_mutation_is_preserved():

@@ -1,5 +1,6 @@
 # MSA, Template, and RNA MSA Pipeline
 
+
 OpenDDE can use precomputed feature files or generate them with CLI helpers.
 
 ## JSON fields
@@ -34,20 +35,20 @@ RNA:
 
 ```bash
 # Protein MSA only
-opendde msa -i examples/input.json -o ./output
+python runner/batch_inference.py msa -i examples/cofold/input.json -o ./output
 
 # Protein MSA + template search
-opendde mt -i examples/input.json -o ./output
+python runner/batch_inference.py mt -i examples/cofold/input.json -o ./output
 
 # Protein MSA + template search + RNA MSA when RNA is present
-opendde prep -i examples/input.json -o ./output
+python runner/batch_inference.py prep -i examples/cofold/input.json -o ./output
 ```
 
 Updated JSON files are written next to the input JSON.
 
 ## Protein MSA
 
-`opendde msa` uses the public ColabFold MMseqs2 API
+`python runner/batch_inference.py msa` uses the public ColabFold MMseqs2 API
 (`https://api.colabfold.com`) unless MSA paths already exist. The service is
 shared and rate-limited; for batch runs, provide precomputed A3M files.
 
@@ -74,7 +75,7 @@ $OPENDDE_ROOT_DIR/search_database/pdb_seqres.fasta
 Run with explicit tools/database if needed:
 
 ```bash
-opendde mt -i examples/input.json -o ./output \
+python runner/batch_inference.py mt -i examples/cofold/input.json -o ./output \
   --hmmsearch_binary_path /path/to/hmmsearch \
   --hmmbuild_binary_path /path/to/hmmbuild \
   --seqres_database_path /path/to/pdb_seqres.fasta
@@ -90,7 +91,7 @@ RNA MSA uses HMMER (`nhmmer`, `hmmalign`, `hmmbuild`) against NT-RNA, Rfam, and
 RNAcentral databases.
 
 ```bash
-opendde prep -i my_rna_job.json -o ./output \
+python runner/batch_inference.py prep -i my_rna_job.json -o ./output \
   --nhmmer_binary_path /path/to/nhmmer \
   --hmmalign_binary_path /path/to/hmmalign \
   --hmmbuild_binary_path /path/to/hmmbuild

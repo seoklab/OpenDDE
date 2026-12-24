@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 import gzip
 import json
 import pickle
@@ -7,19 +9,33 @@ from typing import TYPE_CHECKING, Any, Union
 # Only import lmdb for type checking (no runtime cost)
 if TYPE_CHECKING:
     import lmdb
+    import polars as pl
 
 import hashlib
 import os
 from pathlib import Path
 
-import torch
-
 from opendde.utils.logger import get_logger
-from opendde.utils.torch_utils import map_values_to_list, to_device
+from opendde.utils.torch_utils import map_values_to_list
 
 logger = get_logger(__name__)
 
 _JSON_FILE_CACHE: dict[str, Any] = {}
+
+
+def scan_parquet_table(
+    path: Union[str, Path], columns: list[str] | None = None
+) -> "pl.LazyFrame":
+    import polars as pl
+
+    table = pl.scan_parquet(str(path))
+    return table.select(columns) if columns is not None else table
+
+
+def read_parquet_table(
+    path: Union[str, Path], columns: list[str] | None = None
+) -> "pl.DataFrame":
+    return scan_parquet_table(path=path, columns=columns).collect()
 
 
 def compat_pickle_load(file_obj: Any) -> Any:
@@ -59,7 +75,8 @@ class LMDBDict:
                 import lmdb
             except ImportError as e:
                 raise ImportError(
-                    "LMDB is required to use LMDBDict. Please install it via: pip install lmdb"
+                    "LMDB is required to use LMDBDict. Install it with: "
+                    "python -m pip install lmdb or uv pip install lmdb"
                 ) from e
 
             env = lmdb.open(
@@ -187,6 +204,18 @@ def load_gzip_pickle(pkl: Union[str, Path]) -> Any:
     return data
 
 
+def dump_gzip_pickle(data: Any, pkl: Union[str, Path]):
+    """
+    Dump a gzip pickle file.
+
+    Args:
+        data (Any): The data to be dumped.
+        pkl (Union[str, Path]): A gzip pickle file path.
+    """
+    with gzip.open(pkl, "wb") as f:
+        pickle.dump(data, f)
+
+
 class FloatEncoder(json.JSONEncoder):
     def __init__(self, *args, **kwargs):
         self.precision = kwargs.pop("precision", 2)
@@ -213,7 +242,3 @@ def save_json(data, output_fpath, indent=4):
             json.dump(data_json, f, indent=indent)
         else:
             json.dump(data_json, f)
-
-
-def save_tensor(data, output_fpath):
-    torch.save(to_device(data, device=None), output_fpath)

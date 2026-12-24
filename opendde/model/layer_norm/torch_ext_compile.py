@@ -1,11 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Aureka AI Research
 import os
-from typing import Any
+from typing import Any, Optional
 
 from torch.utils.cpp_extension import load
 
 
 def compile(
-    name: str, sources: list[str], extra_include_paths: list[str], build_directory: str
+    name: str,
+    sources: list[str],
+    extra_include_paths: list[str],
+    build_directory: Optional[str] = None,
 ) -> Any:
     # Query supported architectures from nvcc (resolved via PyTorch's
     # CUDA_HOME so we use the same toolchain as cpp_extension.load).
@@ -23,8 +28,6 @@ def compile(
 
     _supported = set()
     try:
-        if _nvcc is None:
-            raise FileNotFoundError("nvcc not found")
         out = subprocess.check_output(
             [_nvcc, "--list-gpu-arch"], text=True, stderr=subprocess.STDOUT
         )
@@ -69,7 +72,7 @@ def compile(
             "-DVERSION_GE_1_1",
             "-DVERSION_GE_1_3",
             "-DVERSION_GE_1_5",
-            "-std=c++17",
+            "-std=c++20",
             "-maxrregcount=32",
             "-U__CUDA_NO_HALF_OPERATORS__",
             "-U__CUDA_NO_HALF_CONVERSIONS__",
